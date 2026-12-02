@@ -1759,8 +1759,6 @@ pub fn is_runtime_global_ident(name: &str) -> bool {
             | "Date"
             | "Set"
             | "Map"
-            | "WeakMap"
-            | "WeakSet"
             | "Float64Array"
             | "Float32Array"
             | "Int8Array"

@@ -59,7 +59,7 @@ fn extract_num(v: Option<&Value>) -> u64 {
 /// in blocking loops so setTimeout callbacks can fire.
 #[allow(dead_code)] // Used by embedders with blocking poll loops; AppKit uses [`drain_timers`] instead.
 pub fn sleep_with_drain(ms: u64) {
-    run_due_timers();
+    drain_timers();
     std::thread::sleep(Duration::from_millis(ms));
 }
 
@@ -68,7 +68,14 @@ pub fn sleep_with_drain(ms: u64) {
 #[inline]
 pub fn drain_timers() {
     run_ready_reactions();
-    run_due_timers();
+    // One timer at a time, each followed by the handlers it settled (bounded: a timer that keeps
+    // scheduling due timers must not starve the caller).
+    for _ in 0..64 {
+        if !take_due_timers_and_run() {
+            break;
+        }
+        run_ready_reactions();
+    }
 }
 
 /// Run the `.then` handlers whose promise has settled, including ones those handlers make ready.
@@ -126,31 +133,31 @@ pub fn run_event_loop() {
     }
 }
 
-/// Run the timers that are due now; `true` if any ran.
+/// Run the earliest due timer, if any; `true` if one ran. One at a time, so the event loop runs
+/// the promise handlers a callback settles before the next timer (and a timer cleared by one of
+/// them does not fire).
 fn take_due_timers_and_run() -> bool {
-    let due = take_due_timers();
-    let ran = !due.is_empty();
-    for (id, callback, args, interval_ms) in due {
-        fire(id, callback, args, interval_ms);
+    let next = REGISTRY.with(|r| {
+        let mut reg = r.borrow_mut();
+        let now = Instant::now();
+        let id = reg
+            .iter()
+            .filter(|(_, e)| e.due <= now)
+            .min_by(|a, b| a.1.due.cmp(&b.1.due).then(a.0.cmp(b.0)))
+            .map(|(id, _)| *id)?;
+        reg.remove(&id).map(|e| (id, e))
+    });
+    match next {
+        Some((id, e)) => {
+            fire(id, e.callback, e.args, e.interval_ms);
+            true
+        }
+        None => false,
     }
-    ran
 }
 
 fn next_due_instant() -> Option<Instant> {
     REGISTRY.with(|r| r.borrow().values().map(|e| e.due).min())
-}
-
-/// Run all due timer callbacks (including timers scheduled by other timers).
-fn run_due_timers() {
-    for _ in 0..64 {
-        let due = take_due_timers();
-        if due.is_empty() {
-            break;
-        }
-        for (id, callback, args, interval_ms) in due {
-            fire(id, callback, args, interval_ms);
-        }
-    }
 }
 
 /// Run one timer callback; an interval is re-armed unless the callback cleared it.
@@ -166,28 +173,6 @@ fn fire(id: u64, callback: Value, args: Vec<Value>, interval_ms: u64) {
     if interval_ms > 0 && FIRING.with(|f| f.borrow_mut().remove(&id)) {
         re_register_interval(id, callback, args, interval_ms);
     }
-}
-
-fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
-    let now = Instant::now();
-    REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let mut due: Vec<_> = reg
-            .iter()
-            .filter(|(_, e)| e.due <= now)
-            .map(|(id, e)| (e.due, *id, e.callback.clone(), e.args.clone(), e.interval_ms))
-            .collect();
-        // Deterministic JS timer order: earliest `due` first, ties broken by registration order
-        // (the monotonic id). REGISTRY is a HashMap whose iteration order is otherwise arbitrary,
-        // which scrambled same-delay timers (e.g. three `setTimeout(_, 0)` firing out of order).
-        due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (_, id, _, _, _) in &due {
-            reg.remove(id);
-        }
-        due.into_iter()
-            .map(|(_, id, cb, args, iv)| (id, cb, args, iv))
-            .collect()
-    })
 }
 
 fn re_register_interval(id: u64, callback: Value, args: Vec<Value>, interval_ms: u64) {
@@ -206,7 +191,7 @@ fn re_register_interval(id: u64, callback: Value, args: Vec<Value>, interval_ms:
 }
 
 /// setTimeout(callback, delayMs, ...args) - returns timer id.
-/// Callbacks run when run_due_timers() is invoked (e.g. from ws.receiveTimeout poll loop).
+/// Callbacks run when drain_timers() is invoked (e.g. from ws.receiveTimeout poll loop).
 pub fn set_timeout(args: &[Value]) -> Value {
     let callback = args.first().cloned().unwrap_or(Value::Null);
     let delay_ms = extract_num(args.get(1)).min(3_600_000);

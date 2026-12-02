@@ -29,8 +29,7 @@ pub fn parse_with_options(source: &str, options: LexerOptions) -> Result<Program
 }
 
 /// Like [`parse`], and also returns the source start `(line, col)` of every statement the parser
-/// desugared (destructuring defaults, computed or numeric keys, `?.` chains, switch fall-through,
-/// prefix `++obj.x`, …). The AST of such a statement is not the syntax as written, so a tool that
+/// desugared (`?.` chains, prefix `++obj.x`). The AST of such a statement is not the syntax as written, so a tool that
 /// prints source back (the formatter) should keep those statements verbatim.
 pub fn parse_with_lowered(source: &str) -> Result<(Program, Vec<(usize, usize)>), String> {
     let options = LexerOptions::from_env();

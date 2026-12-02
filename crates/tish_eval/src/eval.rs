@@ -458,20 +458,6 @@ impl Evaluator {
                 ),
                 true,
             );
-            s.set(
-                "WeakMap".into(),
-                crate::value_convert::core_to_eval(
-                    tishlang_builtins::collections::weak_map_constructor_value(),
-                ),
-                true,
-            );
-            s.set(
-                "WeakSet".into(),
-                crate::value_convert::core_to_eval(
-                    tishlang_builtins::collections::weak_set_constructor_value(),
-                ),
-                true,
-            );
 
             s.set(
                 "Symbol".into(),

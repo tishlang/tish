@@ -2508,12 +2508,11 @@ fn f() {
     #[test]
     fn desugared_syntax_is_kept_as_written() {
         // The parser lowers these to other AST shapes; printing the AST would rewrite the user's
-        // code into the desugaring (temps, `Object.fromEntries`, duplicated case bodies).
-        let src = "let { a = 1, b: [c = 2] } = o\nfor (const [k, v] of m) { log(k) }\nlet q = { 3: 4, [k]: 5 }\n++q.n\nn?.f()\nswitch (x) {\n  default:\n    z()\n  case 1:\n  case 2:\n    w()\n}\nlet   plain = {a:1}\n";
+        // code into the desugaring (`q.n = q.n + 1`, `n === null ? null : n.f()`).
+        let src = "++q.n\nn?.f()\nlet r = a?.b.c ?? 0\nlet   plain = {a:1}\n";
         let out = format_source(src).unwrap();
         assert!(!out.contains("__tish_"), "temps leaked:\n{out}");
-        assert!(!out.contains("fromEntries"), "{out}");
-        for line in src.lines().take(12) {
+        for line in src.lines().take(3) {
             assert!(out.contains(line), "`{line}` not kept:\n{out}");
         }
         assert!(out.contains("let plain = { a: 1 }"), "plain code still formatted:\n{out}");

@@ -140,28 +140,14 @@ pub struct Parser<'a> {
     /// Token index where the innermost statement being parsed starts (its header line's indent is
     /// what an indented body must exceed).
     stmt_start: usize,
-    /// Destructuring defaults (`{ a = 1 }`, `[x = 0]`) met while parsing patterns, waiting for the
-    /// enclosing declaration / parameter list / loop to bind them (#785). Stack discipline: each
-    /// consumer marks the length before its pattern and takes everything pushed after it.
-    pending_defaults: Vec<PendingDefault>,
     /// Counter for parser-generated temporaries (`__tish_d0`, …).
     tmp_counter: usize,
     /// Source start of every statement whose AST is a desugaring rather than the syntax as written
-    /// (destructuring defaults, computed keys, `?.` chains, switch fall-through, …). Tooling that
+    /// (`?.` chains, prefix `++obj.x`). Tooling that
     /// prints source back (the formatter) keeps those statements verbatim.
     lowered: Vec<(usize, usize)>,
 }
 
-/// One destructuring default: the pattern bound `temp` in place of `target`; afterwards
-/// `target = temp ?? default` is bound, then the defaults nested inside `target` (`after`).
-#[derive(Debug, Clone)]
-struct PendingDefault {
-    target: DestructElement,
-    temp: Arc<str>,
-    span: Span,
-    default: Expr,
-    after: Vec<PendingDefault>,
-}
 
 /// Maximum expression/statement nesting the parser will descend before returning a catchable error.
 /// Deep enough for any realistic hand-written or generated source; shallow enough that the descent
@@ -188,7 +174,6 @@ impl<'a> Parser<'a> {
             depth: 0,
             offside,
             stmt_start: 0,
-            pending_defaults: Vec::new(),
             tmp_counter: 0,
             lowered: Vec::new(),
         }
@@ -216,62 +201,6 @@ impl<'a> Parser<'a> {
         Arc::from(format!("__tish_{kind}{n}").as_str())
     }
 
-    /// The statements that bind destructuring defaults (#785): `target = temp ?? default` for each,
-    /// in source order, each followed by the defaults nested inside its target. A default applies
-    /// when the value is `null` (Tish has no `undefined`) or missing.
-    fn default_bindings(recs: Vec<PendingDefault>, mutable: bool, out: &mut Vec<Statement>) {
-        for r in recs {
-            let span = r.span;
-            let init = Expr::NullishCoalesce {
-                left: Box::new(Expr::Ident { name: r.temp, span }),
-                right: Box::new(r.default),
-                span,
-            };
-            match r.target {
-                DestructElement::Ident(name, name_span) => out.push(Statement::VarDecl {
-                    name,
-                    name_span,
-                    mutable,
-                    type_ann: None,
-                    init: Some(init),
-                    span,
-                }),
-                DestructElement::Pattern(p) => out.push(Statement::VarDeclDestructure {
-                    pattern: *p,
-                    mutable,
-                    init,
-                    span,
-                }),
-                DestructElement::Rest(..) => {}
-            }
-            Self::default_bindings(r.after, mutable, out);
-        }
-    }
-
-    /// Parse an optional `= default` after a pattern element. When present the element binds a
-    /// fresh temporary instead, and the default is queued (with the defaults that were queued while
-    /// parsing a nested target, which must bind after it). `mark` is the queue length before the
-    /// element was parsed.
-    fn element_default(&mut self, elem: DestructElement, mark: usize) -> Result<DestructElement, String> {
-        if !matches!(self.peek_kind(), Some(TokenKind::Assign)) {
-            return Ok(elem);
-        }
-        let start = self.peek().map(|t| t.span.start).unwrap_or((0, 0));
-        self.advance(); // =
-        let after = self.pending_defaults.split_off(mark);
-        let default = self.parse_expr()?;
-        let span = Span { start, end: default.span().end };
-        let temp = self.fresh_temp("d");
-        self.pending_defaults.push(PendingDefault {
-            target: elem,
-            temp: Arc::clone(&temp),
-            span,
-            default,
-            after,
-        });
-        Ok(DestructElement::Ident(temp, span))
-    }
-
     /// Whether `t` can be a property name after `.`/`?.` or an object key: any IdentifierName,
     /// reserved words included (ES5+, #781). Keyword tokens carry their spelling in `literal`.
     fn is_identifier_name_token(t: &Token) -> bool {
@@ -281,53 +210,6 @@ impl<'a> Parser<'a> {
                 .literal
                 .as_deref()
                 .is_some_and(|l| TokenKind::keyword_or_ident(l) == t.kind),
-        }
-    }
-
-    /// ToString of a numeric object key: integers print without a fraction, others in shortest
-    /// round-trip form (`1.50` → `"1.5"`).
-    fn number_key(n: f64) -> String {
-        if n == 0.0 {
-            "0".to_string()
-        } else if n.fract() == 0.0 && n.abs() < 1e21 {
-            format!("{}", n as i128)
-        } else {
-            format!("{}", n)
-        }
-    }
-
-    /// Prepend statements to a body (wrapping a non-block body in a block).
-    fn prepend_param_defaults_stmts(body: Statement, mut pre: Vec<Statement>) -> Statement {
-        match body {
-            Statement::Block { mut statements, span } => {
-                pre.append(&mut statements);
-                Statement::Block { statements: pre, span }
-            }
-            other => {
-                let span = other.span();
-                pre.push(other);
-                Statement::Block { statements: pre, span }
-            }
-        }
-    }
-
-    /// Wrap a function body so it first binds the destructuring defaults of its parameters.
-    fn prepend_param_defaults(body: Statement, recs: Vec<PendingDefault>) -> Statement {
-        if recs.is_empty() {
-            return body;
-        }
-        let mut pre = Vec::new();
-        Self::default_bindings(recs, true, &mut pre);
-        match body {
-            Statement::Block { mut statements, span } => {
-                pre.append(&mut statements);
-                Statement::Block { statements: pre, span }
-            }
-            other => {
-                let span = other.span();
-                pre.push(other);
-                Statement::Block { statements: pre, span }
-            }
         }
     }
 
@@ -714,25 +596,15 @@ impl<'a> Parser<'a> {
             self.peek_kind(),
             Some(TokenKind::LBracket) | Some(TokenKind::LBrace)
         ) {
-            let mark = self.pending_defaults.len();
             let pattern = self.parse_destruct_pattern()?;
-            let recs = self.pending_defaults.split_off(mark);
             self.expect(TokenKind::Assign)?;
             let init = self.parse_expr()?;
-            let decl = Statement::VarDeclDestructure {
+            return Ok(Statement::VarDeclDestructure {
                 pattern,
                 mutable,
                 init,
                 span: self.span_end(span_start),
-            };
-            if recs.is_empty() {
-                return Ok(decl);
-            }
-            // `let { a = 1 } = o` → `let { a: t } = o; let a = t ?? 1` (#785)
-            let span = decl.span();
-            let mut statements = vec![decl];
-            Self::default_bindings(recs, mutable, &mut statements);
-            return Ok(Statement::Multi { statements, span });
+            });
         }
 
         let name_tok = self.expect_identifier_name()?;
@@ -799,8 +671,7 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // Nested pattern or identifier, with an optional `= default` (#785)
-            let mark = self.pending_defaults.len();
+            // Nested pattern or identifier
             let elem = match self.peek_kind() {
                 Some(TokenKind::LBracket) | Some(TokenKind::LBrace) => {
                     let nested = self.parse_destruct_pattern()?;
@@ -817,7 +688,6 @@ impl<'a> Parser<'a> {
                 }
                 _ => return Err("Expected identifier or pattern in destructuring".to_string()),
             };
-            let elem = self.element_default(elem, mark)?;
             elements.push(Some(elem));
 
             if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
@@ -850,7 +720,6 @@ impl<'a> Parser<'a> {
                 end: key_tok.span.end,
             };
             let key = key_tok.literal.clone().ok_or("Expected identifier")?;
-            let mark = self.pending_defaults.len();
 
             let value = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
                 self.advance();
@@ -878,7 +747,6 @@ impl<'a> Parser<'a> {
                 }
                 DestructElement::Ident(key.clone(), key_span)
             };
-            let value = self.element_default(value, mark)?;
 
             props.push(DestructProp { key, value });
 
@@ -899,10 +767,7 @@ impl<'a> Parser<'a> {
             self.peek_kind(),
             Some(TokenKind::LBracket | TokenKind::LBrace)
         ) {
-            let pat_start = self.peek().map(|t| t.span.start).unwrap_or((0, 0));
-            let mark = self.pending_defaults.len();
             let pattern = self.parse_destruct_pattern()?;
-            let pat_span = Span { start: pat_start, end: self.previous_span_end() };
             let type_ann = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
                 self.advance();
                 Some(self.parse_type_annotation()?)
@@ -915,26 +780,6 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if let Some(default) = default {
-                // `fn f({ a } = {})`: take a plain parameter and destructure `param ?? default` at
-                // the top of the body, the same lowering as element defaults (#785), so every
-                // backend supports it.
-                let after = self.pending_defaults.split_off(mark);
-                let temp = self.fresh_temp("p");
-                self.pending_defaults.push(PendingDefault {
-                    target: DestructElement::Pattern(Box::new(pattern)),
-                    temp: Arc::clone(&temp),
-                    span: pat_span,
-                    default,
-                    after,
-                });
-                return Ok(FunParam::Simple(TypedParam {
-                    name: temp,
-                    name_span: pat_span,
-                    type_ann,
-                    default: None,
-                }));
-            }
             return Ok(FunParam::Destructure {
                 pattern,
                 type_ann,
@@ -1269,7 +1114,6 @@ impl<'a> Parser<'a> {
         let name = name_tok.literal.clone().ok_or("Expected function name")?;
         self.parse_type_params()?; // generic `fn f<T, U>(…)` — fn type params run gradually (boxed)
         self.expect(TokenKind::LParen)?;
-        let pmark = self.pending_defaults.len();
         let mut params = Vec::with_capacity(4);
         let mut rest_param = None;
         while !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
@@ -1305,7 +1149,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen)?;
-        let param_defaults = self.pending_defaults.split_off(pmark);
 
         // Optional return type: `: Type`
         let return_type = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
@@ -1329,7 +1172,6 @@ impl<'a> Parser<'a> {
         } else {
             Box::new(self.parse_block()?)
         };
-        let body = Box::new(Self::prepend_param_defaults(*body, param_defaults));
 
         // The declaration spans from `fn`/`async` through the END of its body. `parse_block` now
         // ends the body block exactly at its closing `}` (#158), so the body's end IS the function's
@@ -1490,7 +1332,6 @@ impl<'a> Parser<'a> {
         let name = name_tok.literal.clone().ok_or("Expected function name")?;
         self.parse_type_params()?; // generic `fn f<T, U>(…)` — fn type params run gradually (boxed)
         self.expect(TokenKind::LParen)?;
-        let pmark = self.pending_defaults.len();
         let mut params = Vec::with_capacity(4);
         let mut rest_param = None;
         while !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
@@ -1525,7 +1366,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen)?;
-        self.pending_defaults.truncate(pmark); // a bodiless declaration binds nothing
         let return_type = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
             self.advance();
             Some(self.parse_type_annotation()?)
@@ -1592,54 +1432,6 @@ impl<'a> Parser<'a> {
             let mutable = matches!(self.peek_kind(), Some(TokenKind::Let));
             let var_span_start = self.peek().map(|t| t.span.start).unwrap_or((0, 0));
             self.advance();
-            // `for (const [k, v] of xs)` / `for (const { a = 1 } of xs)` (#569): iterate a fresh
-            // binding and destructure it at the top of each iteration's body.
-            if matches!(self.peek_kind(), Some(TokenKind::LBracket | TokenKind::LBrace)) {
-                let pat_start = self.peek().map(|t| t.span.start).unwrap_or(var_span_start);
-                let mark = self.pending_defaults.len();
-                let pattern = self.parse_destruct_pattern()?;
-                let recs = self.pending_defaults.split_off(mark);
-                let pat_span = Span { start: pat_start, end: self.previous_span_end() };
-                let is_of = matches!(self.peek_kind(), Some(TokenKind::Of));
-                if !is_of && !matches!(self.peek_kind(), Some(TokenKind::In)) {
-                    return Err("Expected `of` or `in` after a destructuring pattern in `for`".to_string());
-                }
-                self.advance();
-                let subject = self.parse_expr()?;
-                self.expect(TokenKind::RParen)?;
-                let body = self.parse_block_or_statement()?;
-                let temp = self.fresh_temp("it");
-                let mut statements = vec![Statement::VarDeclDestructure {
-                    pattern,
-                    mutable,
-                    init: Expr::Ident { name: Arc::clone(&temp), span: pat_span },
-                    span: pat_span,
-                }];
-                Self::default_bindings(recs, mutable, &mut statements);
-                let body_span = body.span();
-                statements.push(body);
-                let body = Box::new(Statement::Block {
-                    statements,
-                    span: Span { start: pat_span.start, end: body_span.end },
-                });
-                return Ok(if is_of {
-                    Statement::ForOf {
-                        name: temp,
-                        name_span: pat_span,
-                        iterable: subject,
-                        body,
-                        span: self.span_end(span_start),
-                    }
-                } else {
-                    Statement::ForIn {
-                        name: temp,
-                        name_span: pat_span,
-                        object: subject,
-                        body,
-                        span: self.span_end(span_start),
-                    }
-                });
-            }
             let for_name_tok = self.expect(TokenKind::Ident)?;
             let name_span = Span {
                 start: for_name_tok.span.start,
@@ -1797,31 +1589,33 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expr()?;
         self.expect(TokenKind::RParen)?;
         self.expect(TokenKind::LBrace)?;
-        // Clauses in source order; `None` is `default` (allowed anywhere, at most once — #783).
-        let mut clauses: Vec<(Option<Expr>, Vec<Statement>)> = Vec::new();
-        let mut saw_default = false;
+        let mut cases = Vec::new();
+        let mut default_body = None;
         loop {
-            let is_case = matches!(self.peek_kind(), Some(TokenKind::Case));
-            if is_case || matches!(self.peek_kind(), Some(TokenKind::Default)) {
+            if matches!(self.peek_kind(), Some(TokenKind::Case)) {
                 self.advance();
-                let label = if is_case {
-                    Some(self.parse_expr()?)
-                } else {
-                    if saw_default {
-                        return Err("More than one default clause in switch statement".to_string());
-                    }
-                    saw_default = true;
-                    None
-                };
+                let case_expr = self.parse_expr()?;
                 self.expect(TokenKind::Colon)?;
                 let mut body = Vec::new();
-                while !matches!(
-                    self.peek_kind(),
-                    Some(TokenKind::Case | TokenKind::Default | TokenKind::RBrace) | None
-                ) {
+                while !matches!(self.peek_kind(), Some(TokenKind::Case))
+                    && !matches!(self.peek_kind(), Some(TokenKind::Default))
+                    && !matches!(self.peek_kind(), Some(TokenKind::RBrace))
+                    && self.peek_kind().is_some()
+                {
                     body.push(self.parse_statement()?);
                 }
-                clauses.push((label, body));
+                cases.push((Some(case_expr), body));
+            } else if matches!(self.peek_kind(), Some(TokenKind::Default)) {
+                self.advance();
+                self.expect(TokenKind::Colon)?;
+                let mut body = Vec::new();
+                while !matches!(self.peek_kind(), Some(TokenKind::RBrace))
+                    && self.peek_kind().is_some()
+                {
+                    body.push(self.parse_statement()?);
+                }
+                default_body = Some(body);
+                break;
             } else if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
                 break;
             } else {
@@ -1829,66 +1623,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RBrace)?;
-        let default_last = clauses.iter().position(|(l, _)| l.is_none()).map_or(true, |i| i + 1 == clauses.len());
-        let falls = clauses.iter().rev().skip(1).any(|(_, b)| !Self::ends_abruptly(b));
-        if !default_last || falls {
-            self.mark_lowered();
-        }
-        let (cases, default_body) = Self::lower_switch_fallthrough(clauses);
         Ok(Statement::Switch {
             expr,
             cases,
             default_body,
             span: self.span_end(span_start),
         })
-    }
-
-    /// JS fall-through (#782) and `default` in any position (#783), lowered for backends that run
-    /// one clause per match. Each clause's body is extended with the following clauses' bodies up
-    /// to the first one that ends abruptly (`break`/`continue`/`return`/`throw`); a `break` in the
-    /// copied code still leaves the switch, so execution is exactly JS's. The `default` clause moves
-    /// to `default_body` (cases are still tried first, in order) with its own fall-through body.
-    fn lower_switch_fallthrough(
-        clauses: Vec<(Option<Expr>, Vec<Statement>)>,
-    ) -> (Vec<(Option<Expr>, Vec<Statement>)>, Option<Vec<Statement>>) {
-        let n = clauses.len();
-        let mut effective: Vec<Vec<Statement>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut body = clauses[i].1.clone();
-            let mut j = i;
-            while j + 1 < n && !Self::ends_abruptly(&clauses[j].1) {
-                j += 1;
-                body.extend(clauses[j].1.iter().cloned());
-            }
-            effective.push(body);
-        }
-        let mut cases = Vec::with_capacity(n);
-        let mut default_body = None;
-        for ((label, _), body) in clauses.into_iter().zip(effective) {
-            match label {
-                Some(e) => cases.push((Some(e), body)),
-                None => default_body = Some(body),
-            }
-        }
-        (cases, default_body)
-    }
-
-    /// Whether control never reaches the end of `body` (so a switch clause doesn't fall through).
-    fn ends_abruptly(body: &[Statement]) -> bool {
-        fn stmt(s: &Statement) -> bool {
-            match s {
-                Statement::Break { .. }
-                | Statement::Continue { .. }
-                | Statement::Return { .. }
-                | Statement::Throw { .. } => true,
-                Statement::Block { statements, .. } | Statement::Multi { statements, .. } => {
-                    statements.last().is_some_and(stmt)
-                }
-                Statement::If { then_branch, else_branch: Some(e), .. } => stmt(then_branch) && stmt(e),
-                _ => false,
-            }
-        }
-        body.last().is_some_and(stmt)
     }
 
     fn parse_do_while(&mut self) -> Result<Statement, String> {
@@ -1925,49 +1665,15 @@ impl<'a> Parser<'a> {
 
         if matches!(self.peek_kind(), Some(TokenKind::Catch)) {
             self.advance();
-            // `catch { … }` binds nothing (ES2019 optional catch binding, #784).
-            let mut prelude: Vec<Statement> = Vec::new();
-            if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
-                self.advance();
-                if matches!(self.peek_kind(), Some(TokenKind::LBracket | TokenKind::LBrace)) {
-                    // `catch ({ message })`: bind a temporary, destructure it first thing.
-                    let pat_start = self.peek().map(|t| t.span.start).unwrap_or(span_start);
-                    let mark = self.pending_defaults.len();
-                    let pattern = self.parse_destruct_pattern()?;
-                    let recs = self.pending_defaults.split_off(mark);
-                    let pat_span = Span { start: pat_start, end: self.previous_span_end() };
-                    let temp = self.fresh_temp("e");
-                    prelude.push(Statement::VarDeclDestructure {
-                        pattern,
-                        mutable: true,
-                        init: Expr::Ident { name: Arc::clone(&temp), span: pat_span },
-                        span: pat_span,
-                    });
-                    Self::default_bindings(recs, true, &mut prelude);
-                    catch_param_span = Some(pat_span);
-                    catch_param = Some(temp);
-                } else {
-                    let catch_tok = self.expect(TokenKind::Ident)?;
-                    catch_param_span = Some(Span {
-                        start: catch_tok.span.start,
-                        end: catch_tok.span.end,
-                    });
-                    catch_param = catch_tok.literal.clone();
-                }
-                // `catch (e: unknown)` — a type annotation is accepted and erased.
-                if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
-                    self.advance();
-                    self.parse_type_annotation()?;
-                }
-                self.expect(TokenKind::RParen)?;
-            }
-            let body = self.parse_block_or_statement()?;
-            let body = if prelude.is_empty() {
-                body
-            } else {
-                Self::prepend_param_defaults_stmts(body, prelude)
-            };
-            catch_body = Some(Box::new(body));
+            self.expect(TokenKind::LParen)?;
+            let catch_tok = self.expect(TokenKind::Ident)?;
+            catch_param_span = Some(Span {
+                start: catch_tok.span.start,
+                end: catch_tok.span.end,
+            });
+            catch_param = catch_tok.literal.clone();
+            self.expect(TokenKind::RParen)?;
+            catch_body = Some(Box::new(self.parse_block_or_statement()?));
         }
 
         if matches!(self.peek_kind(), Some(TokenKind::Finally)) {
@@ -3184,40 +2890,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                         let expr = self.parse_expr()?;
                         props.push(ObjectProp::Spread(expr));
-                    } else if matches!(self.peek_kind(), Some(TokenKind::LBracket)) {
-                        // Computed key `{ [expr]: v }` (#786). Lowered to an in-order spread of
-                        // `Object.fromEntries([[expr, v]])`, so every backend handles it with the
-                        // existing spread path: keys and values evaluate left to right, later keys
-                        // win, and the key goes through ToPropertyKey (String) like JS.
-                        self.mark_lowered();
-                        let kstart = self.advance().map(|t| t.span.start).unwrap_or(span.start);
-                        let key_expr = self.parse_expr()?;
-                        self.expect(TokenKind::RBracket)?;
-                        self.expect(TokenKind::Colon)?;
-                        let value = self.parse_expr()?;
-                        let sp = Span { start: kstart, end: value.span().end };
-                        let entry = Expr::Array {
-                            elements: vec![ArrayElement::Expr(key_expr), ArrayElement::Expr(value)],
-                            span: sp,
-                        };
-                        let call = Expr::Call {
-                            callee: Box::new(Expr::Member {
-                                object: Box::new(Expr::Ident { name: Arc::from("Object"), span: sp }),
-                                prop: MemberProp::Name { name: Arc::from("fromEntries"), span: sp },
-                                optional: false,
-                                span: sp,
-                            }),
-                            args: vec![CallArg::Expr(Expr::Array {
-                                elements: vec![ArrayElement::Expr(entry)],
-                                span: sp,
-                            })],
-                            span: sp,
-                        };
-                        props.push(ObjectProp::Spread(call));
                     } else {
-                        if matches!(self.peek_kind(), Some(TokenKind::Number)) {
-                            self.mark_lowered();
-                        }
                         let key_tok = self.advance().ok_or("Expected object key")?;
                         let (key, key_span, is_ident_key) = match key_tok.kind {
                             TokenKind::Ident | TokenKind::Type | TokenKind::Declare => {
@@ -3227,16 +2900,6 @@ impl<'a> Parser<'a> {
                                     end: key_tok.span.end,
                                 };
                                 (k, sp, true)
-                            }
-                            // Numeric key `{ 2: v }` → its canonical string `"2"` (`1.50` → `"1.5"`, #786).
-                            TokenKind::Number => {
-                                let raw = key_tok.literal.clone().ok_or("Expected number key")?;
-                                let n: f64 = raw.parse().map_err(|_| format!("Invalid number key: {raw}"))?;
-                                let sp = Span {
-                                    start: key_tok.span.start,
-                                    end: key_tok.span.end,
-                                };
-                                (Arc::from(Self::number_key(n).as_str()), sp, false)
                             }
                             // Reserved words are valid keys: `{ default: 1, new: 2 }` (#781).
                             _ if Self::is_identifier_name_token(key_tok) => {
@@ -3353,7 +3016,6 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<Expr>, String> {
         // Save position for backtracking
         let saved_pos = self.pos;
-        let pmark = self.pending_defaults.len();
 
         // Try to parse as arrow function params
         let mut params = Vec::new();
@@ -3398,27 +3060,10 @@ impl<'a> Parser<'a> {
         if !is_arrow {
             // Backtrack - it's not an arrow function
             self.pos = saved_pos;
-            self.pending_defaults.truncate(pmark);
             return Ok(None);
         }
 
-        let param_defaults = self.pending_defaults.split_off(pmark);
         let body = self.parse_arrow_body()?;
-        let body = if param_defaults.is_empty() {
-            body
-        } else {
-            let block = match body {
-                ArrowBody::Block(b) => *b,
-                ArrowBody::Expr(e) => {
-                    let span = e.span();
-                    Statement::Block {
-                        statements: vec![Statement::Return { value: Some(*e), span }],
-                        span,
-                    }
-                }
-            };
-            ArrowBody::Block(Box::new(Self::prepend_param_defaults(block, param_defaults)))
-        };
         let end = self.previous_span_end();
 
         Ok(Some(Expr::ArrowFunction {
@@ -3448,7 +3093,6 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         self.expect(TokenKind::LParen)?;
-        let pmark = self.pending_defaults.len();
         let mut params = Vec::new();
         while !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
             params.push(self.parse_fun_param()?);
@@ -3457,13 +3101,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen)?;
-        let param_defaults = self.pending_defaults.split_off(pmark);
         // Optional return-type annotation (`: T`) — parsed and discarded (ArrowFunction carries none).
         if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
             self.advance();
             self.parse_type_annotation()?;
         }
-        let block = Self::prepend_param_defaults(self.parse_block()?, param_defaults);
+        let block = self.parse_block()?;
         let end = self.previous_span_end();
         Ok(Expr::ArrowFunction {
             async_,

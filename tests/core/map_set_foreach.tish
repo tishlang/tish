@@ -1,0 +1,5 @@
+// #790: Map/Set forEach.
+const m = new Map([["a", 1], ["b", 2]])
+m.forEach((v, k, map) => console.log("map", k, v, map.size))
+const s = new Set([1, 2])
+s.forEach((v, k, set) => console.log("set", v, k, set.size))

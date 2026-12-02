@@ -1,0 +1,38 @@
+// #781 keywords as property names (Tish's own APIs: Set/Map .delete, Promise .catch/.finally,
+// Symbol.for), #787 prefix ++/--, #788 optional call, #780 const reassignment throws.
+
+// #781
+const kw = { default: 1, new: 2, if: 3, delete: 4 }
+console.log(kw.default, kw.new, kw.if, kw.delete)
+const s = new Set([1, 2])
+s.delete(1)
+console.log(s.has(1), s.size)
+
+// #787
+const arr = [10, 20, 30]
+let i = 2
+arr[i - 1]++
+++arr[0]
+const box = { n: 5 }
+console.log(++box.n, --box.n, arr[0], arr[1])
+let j = 1
+++j
+--j
+console.log(j)
+
+// #788
+let maybe = null
+console.log(maybe?.f() ?? "nil", maybe?.a.b.c ?? "nil")
+maybe = { f: function () { return "called" }, a: { b: { c: 7 } } }
+console.log(maybe?.f(), maybe?.a.b.c)
+let evals = 0
+function get() { evals++; return null }
+console.log(get()?.x.y ?? "nil", evals)
+
+// #780
+const fixed = 1
+try {
+  fixed = 2
+} catch (err) {
+  console.log(err.name, err.message, fixed)
+}

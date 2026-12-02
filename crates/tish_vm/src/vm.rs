@@ -862,14 +862,6 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
         "Map".into(),
         tishlang_builtins::collections::map_constructor_value(),
     );
-    g.insert(
-        "WeakMap".into(),
-        tishlang_builtins::collections::weak_map_constructor_value(),
-    );
-    g.insert(
-        "WeakSet".into(),
-        tishlang_builtins::collections::weak_set_constructor_value(),
-    );
 
     for (name, ctor) in [
         (

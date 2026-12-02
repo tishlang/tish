@@ -78,10 +78,15 @@ pub mod sync {
 pub use value::*;
 pub use vmref::{VmReadGuard, VmRef, VmWriteGuard};
 
-/// `process.args`: just the user's arguments (`process.argv.slice(2)`), the same on every backend
-/// — like Deno's `Deno.args`. #778
+/// `process.args`: just the user's arguments, the same on every backend (#778). `process.argv` is
+/// `[tish, script, ...args]` under `tish run` but `[exe, ...args]` in a compiled binary, so the
+/// number of leading entries to skip differs.
 pub fn process_args() -> Vec<String> {
-    process_argv().into_iter().skip(2).collect()
+    #[cfg(not(feature = "portable"))]
+    let skip = if PROCESS_ARGV.get().is_some() { 2 } else { 1 };
+    #[cfg(feature = "portable")]
+    let skip = 1;
+    process_argv().into_iter().skip(skip).collect()
 }
 
 /// [`process_argv`] as a Tish array value.
@@ -98,12 +103,11 @@ pub fn process_args_value() -> Value {
     ))
 }
 
-/// `process.argv`, node-shaped on every backend: `[runtime, script, ...args]`. `tish run <file>
-/// [args...]` sets `[tish-exe, <file>, args...]` (via [`set_process_argv`]) so a script sees its
-/// own args, not the `run` subcommand (#88). Compiled binaries (native, cranelift, llvm, bytecode)
-/// have no separate script, so they get `[exe, exe, ...args]` — the shape Node gives a single
-/// executable application — and `process.argv.slice(2)` / [`process_args`] mean the same thing
-/// everywhere (#778).
+/// `process.argv` for the interpreter / VM. Defaults to the host process's own `std::env::args()`,
+/// but `tish run <file> [args...]` overrides it (via [`set_process_argv`]) with a node-shaped argv
+/// `[tish-exe, <file>, args...]` so a script sees its own args — not the `run` subcommand. Compiled
+/// native binaries don't touch this; they read `std::env::args()` directly (which is already their
+/// own argv). #88
 #[cfg(not(feature = "portable"))]
 static PROCESS_ARGV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -120,22 +124,14 @@ pub fn set_process_argv(argv: Vec<String>) {
 pub fn set_process_argv(_argv: Vec<String>) {}
 
 /// The argv a script should see as `process.argv`: the [`set_process_argv`] override if present,
-/// else the host's `std::env::args()` with the executable repeated as the script slot
-/// (`[exe, exe, ...args]`). Empty under `portable`.
+/// else the host process's `std::env::args()`. Empty under `portable`.
 pub fn process_argv() -> Vec<String> {
     #[cfg(not(feature = "portable"))]
     {
-        let host: Vec<String> = match PROCESS_ARGV.get() {
-            Some(v) => return v.clone(),
+        match PROCESS_ARGV.get() {
+            Some(v) => v.clone(),
             None => std::env::args().collect(),
-        };
-        // A compiled binary has no separate script: repeat the executable in that slot.
-        let mut v = Vec::with_capacity(host.len() + 1);
-        if let Some(exe) = host.first() {
-            v.push(exe.clone());
         }
-        v.extend(host);
-        v
     }
     #[cfg(feature = "portable")]
     {
