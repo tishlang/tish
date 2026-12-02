@@ -125,18 +125,17 @@ pub fn set_process_argv(_argv: Vec<String>) {}
 pub fn process_argv() -> Vec<String> {
     #[cfg(not(feature = "portable"))]
     {
-        match PROCESS_ARGV.get() {
-            Some(v) => v.clone(),
-            None => {
-                let mut it = std::env::args();
-                let exe = it.next().unwrap_or_default();
-                let mut v = Vec::with_capacity(it.len() + 2);
-                v.push(exe.clone());
-                v.push(exe);
-                v.extend(it);
-                v
-            }
+        let host: Vec<String> = match PROCESS_ARGV.get() {
+            Some(v) => return v.clone(),
+            None => std::env::args().collect(),
+        };
+        // A compiled binary has no separate script: repeat the executable in that slot.
+        let mut v = Vec::with_capacity(host.len() + 1);
+        if let Some(exe) = host.first() {
+            v.push(exe.clone());
         }
+        v.extend(host);
+        v
     }
     #[cfg(feature = "portable")]
     {

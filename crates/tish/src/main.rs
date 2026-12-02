@@ -311,7 +311,10 @@ fn run_stdin_pipe(
     fail_on_empty: bool,
 ) -> Result<(), String> {
     // `tish -` / piped stdin: the script is "-", like `node -` (no-op if `tish run -` set it already).
-    let exe = std::env::args().next().unwrap_or_else(|| "tish".to_string());
+    let exe = tishlang_core::process_argv()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "tish".to_string());
     tishlang_core::set_process_argv(vec![exe, "-".to_string()]);
     let mut source = String::new();
     io::stdin()
