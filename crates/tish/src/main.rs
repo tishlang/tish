@@ -310,6 +310,9 @@ fn run_stdin_pipe(
     no_optimize: bool,
     fail_on_empty: bool,
 ) -> Result<(), String> {
+    // `tish -` / piped stdin: the script is "-", like `node -` (no-op if `tish run -` set it already).
+    let exe = std::env::args().next().unwrap_or_else(|| "tish".to_string());
+    tishlang_core::set_process_argv(vec![exe, "-".to_string()]);
     let mut source = String::new();
     io::stdin()
         .read_to_string(&mut source)
@@ -445,6 +448,9 @@ fn run_program(
             );
         }
         let mut eval = tishlang_eval::Evaluator::new();
+        if !features.is_empty() {
+            eval.set_capabilities(vm_capabilities_for_cli_run(features));
+        }
         let value = eval.eval_program(program)?;
         #[cfg(feature = "timers")]
         {
@@ -479,6 +485,7 @@ fn run_program(
         vm.register_native_module(spec, exports);
     }
     let value = vm.run_with_options(&chunk, false)?;
+    vm.run_event_loop();
     if !matches!(value, tishlang_core::Value::Null) {
         println!(
             "{}",
@@ -974,6 +981,19 @@ fn build_file(
         .map_err(|e| format!("Cannot resolve {}: {}", input_path, e))?;
 
     let is_js = input_path.extension().map(|e| e == "js") == Some(true);
+
+    // #793: `--check` / `TISH_CHECK` is a front-end pass for every target. The Rust native codegen
+    // (native, gba, rust-lib) already runs it; every other target runs it here.
+    let rust_codegen =
+        matches!(target, "native" | "gba" | "rust-lib") && native_backend == "rust";
+    let check_mode = std::env::var("TISH_CHECK").unwrap_or_default();
+    if !rust_codegen && !is_js && !check_mode.is_empty() && check_mode != "0" {
+        let root = input_path.parent();
+        let modules = tishlang_compile::resolve_project(&input_path, root)?;
+        tishlang_compile::detect_cycles(&modules)?;
+        let program = tishlang_compile::merge_modules(modules)?.program;
+        tishlang_compile::gradual_type_check(&program).map_err(|e| e.to_string())?;
+    }
 
     if target == "js" {
         return compile_to_js(

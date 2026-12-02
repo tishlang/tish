@@ -858,6 +858,73 @@ pub fn extract_native_import_features(program: &Program) -> Vec<String> {
     features.into_iter().collect()
 }
 
+/// Host globals that native output only binds when a capability is linked in, with that capability.
+/// Kept in step with the `has_feature(..)` blocks of the native preamble (`codegen.rs`).
+pub const FEATURE_GATED_GLOBALS: &[(&str, &str)] = &[
+    ("fetch", "http"),
+    ("fetchAll", "http"),
+    ("serve", "http"),
+    ("registerStaticRoute", "http"),
+    ("setTimeout", "timers"),
+    ("setInterval", "timers"),
+    ("clearTimeout", "timers"),
+    ("clearInterval", "timers"),
+    ("readFile", "fs"),
+    ("writeFile", "fs"),
+    ("fileExists", "fs"),
+    ("isDir", "fs"),
+    ("readDir", "fs"),
+    ("mkdir", "fs"),
+    ("process", "process"),
+    ("RegExp", "regex"),
+];
+
+/// Capabilities a program needs because of what it USES rather than what it imports (#777).
+/// `regex` is the only one inferred: it is pure computation, not an I/O grant, a regex literal is
+/// syntax (it parses to `new RegExp(…)`), and `tish run` never gated it. I/O capabilities are never
+/// inferred: `--feature` exists to restrict them, so a missing one is reported by
+/// [`check_feature_gated_globals`] instead.
+pub fn extract_implied_features(program: &Program) -> Vec<String> {
+    let free = tishlang_resolve::collect_free_globals(program);
+    let mut out = Vec::new();
+    if free.contains("RegExp") {
+        out.push("regex".to_string());
+    }
+    out
+}
+
+/// Fail with a Tish-level error when `program` uses a host global whose capability is not in
+/// `features`, instead of letting the generated Rust fail with `E0425 cannot find value` (#777).
+/// `full` enables every capability. A program that declares its own `fetch` (etc.) is unaffected:
+/// only free, undeclared uses count.
+pub fn check_feature_gated_globals(program: &Program, features: &[String]) -> Result<(), String> {
+    if features.iter().any(|f| f == "full") {
+        return Ok(());
+    }
+    let free = tishlang_resolve::collect_free_globals(program);
+    let mut missing: Vec<(&str, &str)> = FEATURE_GATED_GLOBALS
+        .iter()
+        .filter(|(name, feat)| free.contains(*name) && !features.iter().any(|f| f == feat))
+        .copied()
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)));
+    let mut feats: Vec<&str> = missing.iter().map(|(_, f)| *f).collect();
+    feats.dedup();
+    let names: Vec<String> = missing.iter().map(|(n, f)| format!("`{}` ({})", n, f)).collect();
+    let mut have: Vec<&str> = features.iter().map(String::as_str).collect();
+    have.sort();
+    Err(format!(
+        "this program uses {} but the build does not enable {}. Add {} to `tish build` (this build has: {}).",
+        names.join(", "),
+        feats.iter().map(|f| format!("`{}`", f)).collect::<Vec<_>>().join(", "),
+        feats.iter().map(|f| format!("--feature {}", f)).collect::<Vec<_>>().join(" "),
+        if have.is_empty() { "no capabilities".to_string() } else { have.join(", ") },
+    ))
+}
+
 /// Returns true if the merged program contains native imports (tish:*, @scope/pkg).
 pub fn has_native_imports(program: &Program) -> bool {
     program

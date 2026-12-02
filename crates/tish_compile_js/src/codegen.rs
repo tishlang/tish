@@ -493,9 +493,15 @@ impl Codegen {
                 self.indent += 1;
                 self.emit_statement(body)?;
                 self.indent -= 1;
-                if let (Some(param), Some(cb)) = (catch_param, catch_body) {
-                    let p = Self::escape_ident(param.as_ref());
-                    self.writeln(&format!("}} catch ({}) {{", p));
+                if let Some(cb) = catch_body {
+                    match catch_param {
+                        Some(param) => {
+                            let p = Self::escape_ident(param.as_ref());
+                            self.writeln(&format!("}} catch ({}) {{", p));
+                        }
+                        // `catch { … }` (optional catch binding, #784)
+                        None => self.writeln("} catch {"),
+                    }
                     self.indent += 1;
                     self.emit_statement(cb)?;
                     self.indent -= 1;
@@ -732,6 +738,10 @@ impl Codegen {
                 // it, so it runs `f` after the current work and settles with its result: the caller
                 // gets a promise straight away and `f` still runs apart from it.
                 PROMISE_SPAWN_JS.to_string()
+            }
+            Expr::Member { object, prop, .. } if is_process_args(object, prop) => {
+                // `process.args` (the user's arguments, #778) is Tish's; Node only has `argv`.
+                "process.argv.slice(2)".to_string()
             }
             Expr::Member {
                 object,
@@ -1277,6 +1287,11 @@ fn collect_type_names(modules: &[(PathBuf, &Program)], project_root: &Path) -> T
 
 /// `Promise.spawn` lowered for JS (see the `Expr::Member` arm).
 const PROMISE_SPAWN_JS: &str = "((f) => Promise.resolve().then(() => f()))";
+
+fn is_process_args(object: &Expr, prop: &MemberProp) -> bool {
+    matches!(object, Expr::Ident { name, .. } if name.as_ref() == "process")
+        && matches!(prop, MemberProp::Name { name, .. } if name.as_ref() == "args")
+}
 
 fn is_promise_spawn(object: &Expr, prop: &MemberProp) -> bool {
     matches!(object, Expr::Ident { name, .. } if name.as_ref() == "Promise")

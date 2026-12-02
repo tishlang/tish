@@ -86,7 +86,7 @@ pub use codegen::CompileError;
 pub use codegen::{
     compile, compile_project, compile_project_full, compile_project_full_emit,
     compile_with_features, compile_with_native_modules, compile_with_native_modules_emit,
-    compile_with_native_modules_emit_exports, compile_with_project_root,
+    compile_with_native_modules_emit_exports, compile_with_project_root, gradual_type_check,
 };
 pub use platform_resolve::{
     apply_resolve_env, parse_platform, parse_surface, platform_suffixes, platform_virtual_keys,
@@ -96,6 +96,7 @@ pub use platform_resolve::{
 pub use resolve::{
     cargo_export_fn_name, compute_native_build_artifacts, detect_cycles, ensure_tish_canvas_module,
     export_name_to_rust_ident, extract_native_import_features, format_rust_dependencies_toml,
+    check_feature_gated_globals, extract_implied_features, FEATURE_GATED_GLOBALS,
     generate_native_wrapper_rs, has_external_native_imports, has_native_imports,
     ffi_native_specs, infer_native_module_exports, is_builtin_native_spec, is_cargo_native_spec,
     is_ffi_native_spec, is_native_import,

@@ -23,7 +23,10 @@ use tishlang_ast::Program;
 /// still need the former so [`tishlang_cranelift_runtime`] links `tishlang_vm` with matching gates.
 fn merged_embed_runtime_features(cli: &[String], program: &Program) -> Vec<String> {
     let mut out = cli.to_vec();
-    for f in tishlang_compile::extract_native_import_features(program) {
+    for f in tishlang_compile::extract_native_import_features(program)
+        .into_iter()
+        .chain(tishlang_compile::extract_implied_features(program))
+    {
         if !out.contains(&f) {
             out.push(f);
         }
@@ -31,6 +34,18 @@ fn merged_embed_runtime_features(cli: &[String], program: &Program) -> Vec<Strin
     out.sort();
     out.dedup();
     out
+}
+
+/// [`merged_embed_runtime_features`], then the same missing-capability check the Rust backend runs
+/// (#777), so every native backend reports `fetch` without `http` the same way at build time.
+fn checked_embed_runtime_features(
+    cli: &[String],
+    program: &Program,
+) -> Result<Vec<String>, NativeError> {
+    let features = merged_embed_runtime_features(cli, program);
+    tishlang_compile::check_feature_gated_globals(program, &features)
+        .map_err(|message| NativeError { message })?;
+    Ok(features)
 }
 
 /// Error from native compilation.
@@ -193,7 +208,7 @@ pub fn compile_to_native_with_config(
                 })?
             };
 
-            let cranelift_features = merged_embed_runtime_features(features, &program);
+            let cranelift_features = checked_embed_runtime_features(features, &program)?;
             tishlang_cranelift::compile_chunk_to_native(&chunk, output_path, &cranelift_features)
                 .map_err(|e| NativeError {
                     message: e.to_string(),
@@ -235,7 +250,7 @@ pub fn compile_to_native_with_config(
                     message: e.to_string(),
                 })?
             };
-            let llvm_features = merged_embed_runtime_features(features, &program);
+            let llvm_features = checked_embed_runtime_features(features, &program)?;
             tishlang_llvm::compile_chunk_to_native(&chunk, output_path, &llvm_features)
                 .map_err(|e| NativeError { message: e.message })
         }
@@ -279,11 +294,16 @@ pub fn compile_program_to_native(
                 tishlang_compile::compute_native_build_artifacts(&program, root, &native_modules)
                     .map_err(|e| NativeError { message: e })?;
             let mut all_features = features.to_vec();
-            for f in tishlang_compile::extract_native_import_features(&program) {
+            for f in tishlang_compile::extract_native_import_features(&program)
+                .into_iter()
+                .chain(tishlang_compile::extract_implied_features(&program))
+            {
                 if !all_features.contains(&f) {
                     all_features.push(f);
                 }
             }
+            tishlang_compile::check_feature_gated_globals(&program, &all_features)
+                .map_err(|message| NativeError { message })?;
             let rust_code = tishlang_compile::compile_with_native_modules(
                 &program,
                 project_root,
@@ -324,7 +344,7 @@ pub fn compile_program_to_native(
                     message: e.to_string(),
                 })?
             };
-            let cranelift_features = merged_embed_runtime_features(features, &program);
+            let cranelift_features = checked_embed_runtime_features(features, &program)?;
             tishlang_cranelift::compile_chunk_to_native(&chunk, output_path, &cranelift_features)
                 .map_err(|e| NativeError {
                     message: e.to_string(),
@@ -350,7 +370,7 @@ pub fn compile_program_to_native(
                     message: e.to_string(),
                 })?
             };
-            let llvm_features = merged_embed_runtime_features(features, &program);
+            let llvm_features = checked_embed_runtime_features(features, &program)?;
             tishlang_llvm::compile_chunk_to_native(&chunk, output_path, &llvm_features)
                 .map_err(|e| NativeError { message: e.message })
         }
