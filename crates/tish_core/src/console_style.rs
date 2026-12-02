@@ -22,6 +22,45 @@ use alloc::{
 #[cfg(not(feature = "portable"))]
 static CONSOLE_USES_COLORS: OnceLock<bool> = OnceLock::new();
 
+/// Console levels, lowest first: `console.debug` = 0, `info` = 1, `log` = 2, `warn` = 3, `error` = 4.
+pub const CONSOLE_DEBUG: u8 = 0;
+pub const CONSOLE_INFO: u8 = 1;
+pub const CONSOLE_LOG: u8 = 2;
+pub const CONSOLE_WARN: u8 = 3;
+pub const CONSOLE_ERROR: u8 = 4;
+
+/// Parse a `TISH_LOG_LEVEL` value: `debug` | `info` | `log` | `warn` | `error` (any case), or the
+/// numeric aliases `0`–`4`. Anything else (or unset) is `log`.
+pub fn parse_console_level(s: Option<&str>) -> u8 {
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("debug") | Some("0") => CONSOLE_DEBUG,
+        Some("info") | Some("1") => CONSOLE_INFO,
+        Some("warn") | Some("3") => CONSOLE_WARN,
+        Some("error") | Some("4") => CONSOLE_ERROR,
+        _ => CONSOLE_LOG,
+    }
+}
+
+#[cfg(not(feature = "portable"))]
+static CONSOLE_MIN_LEVEL: OnceLock<u8> = OnceLock::new();
+
+/// Whether a console call at `level` prints under `TISH_LOG_LEVEL` (read once per process). Every
+/// backend uses this, so the same variable filters the same calls everywhere (#792). `error` always
+/// prints.
+#[cfg(not(feature = "portable"))]
+pub fn console_level_enabled(level: u8) -> bool {
+    level >= CONSOLE_ERROR
+        || level
+            >= *CONSOLE_MIN_LEVEL
+                .get_or_init(|| parse_console_level(std::env::var("TISH_LOG_LEVEL").ok().as_deref()))
+}
+
+/// No environment under `portable`: everything from `log` up prints.
+#[cfg(feature = "portable")]
+pub fn console_level_enabled(level: u8) -> bool {
+    level >= CONSOLE_LOG
+}
+
 /// ANSI escape codes (standard 4-bit + bright black for dim).
 const RESET: &str = "\x1b[0m";
 /// Number: yellow (Node-style)

@@ -1,181 +1,127 @@
-//! JavaScript-compatible regular expression support for Tish.
+//! JavaScript-compatible regular expressions for the interpreter.
 //!
-//! Re-exports core types from tishlang_core and provides interpreter-specific functionality.
+//! All matching semantics (exec / lastIndex, @@match, @@replace with `$` substitutions, @@split
+//! with captures, @@search) live once in `tishlang_core::regexp`; this module only converts the
+//! results into interpreter `Value`s, so interp, VM and the native backends agree.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 pub use tishlang_core::{RegExpFlags, TishRegExp};
+use tishlang_core::regexp::{RegExpMatch, StringMatch};
 
 use crate::value::PropMap;
-
 use crate::value::Value;
 
-/// RegExp.prototype.exec(string) - returns match object (array-like with index) or null
-pub fn regexp_exec(re: &mut TishRegExp, input: &str) -> Value {
-    let start = if re.flags.global || re.flags.sticky {
-        re.last_index
-    } else {
-        0
-    };
-
-    let char_count = input.chars().count();
-    if start > char_count {
-        if re.flags.global || re.flags.sticky {
-            re.last_index = 0;
-        }
-        return Value::Null;
-    }
-
-    let byte_start: usize = input.chars().take(start).map(|c| c.len_utf8()).sum();
-    let search_str = &input[byte_start..];
-
-    match re.regex.captures(search_str) {
-        Ok(Some(caps)) => {
-            let full_match = caps.get(0).unwrap();
-
-            if re.flags.sticky && full_match.start() != 0 {
-                re.last_index = 0;
-                return Value::Null;
-            }
-
-            let match_byte_start = byte_start + full_match.start();
-            let match_char_index = input[..match_byte_start].chars().count();
-
-            let mut obj: PropMap = PropMap::default();
-            obj.insert(Arc::from("0"), Value::String(full_match.as_str().into()));
-            for i in 1..caps.len() {
-                let val = match caps.get(i) {
-                    Some(m) => Value::String(m.as_str().into()),
-                    None => Value::Null,
-                };
-                obj.insert(Arc::from(i.to_string().as_str()), val);
-            }
-            obj.insert(Arc::from("index"), Value::Number(match_char_index as f64));
-
-            if re.flags.global || re.flags.sticky {
-                let match_end_chars = input[..byte_start + full_match.end()].chars().count();
-                re.last_index = if full_match.start() == full_match.end() {
-                    match_end_chars + 1
-                } else {
-                    match_end_chars
-                };
-            }
-
-            Value::object(obj)
-        }
-        Ok(None) | Err(_) => {
-            if re.flags.global || re.flags.sticky {
-                re.last_index = 0;
-            }
-            Value::Null
-        }
+fn opt_str(v: &Option<String>) -> Value {
+    match v {
+        Some(s) => Value::String(s.as_str().into()),
+        None => Value::Null,
     }
 }
 
-/// Create a RegExp Value from pattern and flags
+/// The exec result object: keys "0".."n", `index`, `input`, `groups` (object or null), `length`.
+pub fn match_value(m: &RegExpMatch, input: &str) -> Value {
+    let mut obj: PropMap = PropMap::default();
+    for (i, cap) in m.captures.iter().enumerate() {
+        obj.insert(Arc::from(i.to_string().as_str()), opt_str(cap));
+    }
+    obj.insert(Arc::from("index"), Value::Number(m.index as f64));
+    obj.insert(Arc::from("input"), Value::String(input.into()));
+    obj.insert(Arc::from("groups"), groups_value(m));
+    obj.insert(Arc::from("length"), Value::Number(m.captures.len() as f64));
+    Value::object(obj)
+}
+
+fn groups_value(m: &RegExpMatch) -> Value {
+    if !m.has_named_groups() {
+        return Value::Null;
+    }
+    let mut g: PropMap = PropMap::default();
+    for (name, v) in &m.named {
+        g.insert(Arc::from(name.as_str()), opt_str(v));
+    }
+    Value::object(g)
+}
+
+/// `RegExp.prototype.exec(string)`: a match object or null; advances `lastIndex` for g/y.
+pub fn regexp_exec(re: &mut TishRegExp, input: &str) -> Value {
+    match re.exec(input) {
+        Some(m) => match_value(&m, input),
+        None => Value::Null,
+    }
+}
+
+/// Create a RegExp Value from pattern and flags (Err is the SyntaxError message).
 pub fn create_regexp(pattern: &str, flags: &str) -> Result<Value, String> {
     let re = TishRegExp::new(pattern, flags)?;
     Ok(Value::RegExp(Rc::new(RefCell::new(re))))
 }
 
-/// RegExp constructor function - handles `new RegExp(pattern, flags)` or `RegExp(pattern, flags)`
+/// `new RegExp(pattern, flags)` / `RegExp(pattern, flags)`. A RegExp pattern copies its source
+/// (and its flags when `flags` is omitted).
 pub fn regexp_constructor(args: &[Value]) -> Result<Value, String> {
-    let pattern = match args.first() {
-        Some(Value::String(s)) => s.to_string(),
+    let (pattern, inherited_flags) = match args.first() {
         Some(Value::RegExp(re)) => {
-            if args.get(1).is_none() {
-                let re = re.borrow();
-                return create_regexp(&re.source, &re.flags_string());
-            }
-            re.borrow().source.clone()
+            let re = re.borrow();
+            (re.source.clone(), Some(re.flags_string()))
         }
-        Some(v) => v.to_string(),
-        None => String::new(),
+        Some(Value::Null) | None => (String::new(), None),
+        Some(Value::String(s)) => (s.to_string(), None),
+        Some(v) => (v.to_string(), None),
     };
-
     let flags = match args.get(1) {
         Some(Value::String(s)) => s.to_string(),
-        Some(Value::Null) | None => String::new(),
+        Some(Value::Null) | None => inherited_flags.unwrap_or_default(),
         Some(v) => v.to_string(),
     };
-
     create_regexp(&pattern, &flags)
+}
+
+/// A RegExp from a `match`/`search`/`matchAll` argument (`new RegExp(String(arg), flags)`).
+fn regexp_from_arg(arg: &Value, flags: &str) -> Result<Rc<RefCell<TishRegExp>>, String> {
+    match arg {
+        Value::RegExp(re) => Ok(re.clone()),
+        Value::Null => Ok(Rc::new(RefCell::new(TishRegExp::new("", flags)?))),
+        other => Ok(Rc::new(RefCell::new(TishRegExp::new(&other.to_string(), flags)?))),
+    }
 }
 
 // ============== String methods with regex support ==============
 
-/// String.prototype.match(regexp) - returns array of matches or null
-pub fn string_match(input: &str, regexp: &Value) -> Value {
-    match regexp {
-        Value::RegExp(re) => {
-            let mut re = re.borrow_mut();
-
-            if re.flags.global {
-                let mut matches = Vec::new();
-                re.last_index = 0;
-
-                while let Ok(Some(m)) = re.regex.find_from_pos(input, re.last_index) {
-                    matches.push(Value::String(m.as_str().into()));
-                    if m.start() == m.end() {
-                        re.last_index = m.end() + 1;
-                    } else {
-                        re.last_index = m.end();
-                    }
-                    if re.last_index > input.len() {
-                        break;
-                    }
-                }
-
-                re.last_index = 0;
-
-                if matches.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Array(Rc::new(RefCell::new(matches)))
-                }
-            } else {
-                regexp_exec(&mut re, input)
-            }
-        }
-        Value::String(pattern) => match TishRegExp::new(pattern, "") {
-            Ok(mut re) => regexp_exec(&mut re, input),
-            Err(_) => Value::Null,
-        },
-        _ => Value::Null,
-    }
+/// `String.prototype.match(regexp)`: exec result for non-global; array of matched strings (or
+/// null) for global.
+pub fn string_match(input: &str, regexp: &Value) -> Result<Value, String> {
+    let re = regexp_from_arg(regexp, "")?;
+    let r = re.borrow_mut().string_match(input);
+    Ok(match r {
+        StringMatch::None => Value::Null,
+        StringMatch::One(m) => match_value(&m, input),
+        StringMatch::All(v) => Value::Array(Rc::new(RefCell::new(
+            v.into_iter().map(|s| Value::String(s.into())).collect(),
+        ))),
+    })
 }
 
-/// `String.prototype.matchAll(regexp)` — collects every match as an exec-style match object (reusing
-/// `regexp_exec`). Returns `Err(())` if a non-global RegExp is passed (the caller raises a TypeError);
-/// a non-RegExp argument is coerced to a global regex. The caller wraps the results in an iterator.
-pub fn string_match_all(input: &str, regexp: &Value) -> Result<Vec<Value>, ()> {
-    let re_cell = match regexp {
-        Value::RegExp(re) => re.clone(),
-        other => match TishRegExp::new(&other.to_string(), "g") {
-            Ok(re) => Rc::new(RefCell::new(re)),
-            Err(_) => return Ok(Vec::new()),
-        },
-    };
-    if !re_cell.borrow().flags.global {
-        return Err(());
+/// `String.prototype.matchAll(regexp)`: every match as an exec-style object. `Err(None)` is the
+/// non-global TypeError; `Err(Some(msg))` an invalid pattern. Iterates a clone, so the argument's
+/// `lastIndex` is untouched (spec: matchAll species-constructs a copy).
+pub fn string_match_all(input: &str, regexp: &Value) -> Result<Vec<Value>, Option<String>> {
+    let re_cell = regexp_from_arg(regexp, "g").map_err(Some)?;
+    let mut re = re_cell.borrow().clone();
+    if !re.flags.global {
+        return Err(None);
     }
-    let mut results = Vec::new();
-    let mut re = re_cell.borrow_mut();
-    re.last_index = 0;
-    loop {
-        let m = regexp_exec(&mut re, input);
-        if matches!(m, Value::Null) {
-            break;
-        }
-        results.push(m);
-    }
-    re.last_index = 0;
-    Ok(results)
+    let idx = tishlang_core::regexp::CharIndex::new(input);
+    Ok(re
+        .matches_from_last_index(input, &idx)
+        .iter()
+        .map(|m| match_value(m, input))
+        .collect())
 }
 
-/// String.prototype.replace(searchValue, replaceValue)
+/// `String.prototype.replace(searchValue, replaceValue)` with a string replacement.
 pub fn string_replace(input: &str, search: &Value, replace: &Value) -> Value {
     let replacement = match replace {
         Value::String(s) => s.to_string(),
@@ -184,22 +130,11 @@ pub fn string_replace(input: &str, search: &Value, replace: &Value) -> Value {
 
     match search {
         Value::RegExp(re) => {
-            let re = re.borrow();
-            if re.flags.global {
-                match re.regex.replace_all(input, replacement.as_str()) {
-                    std::borrow::Cow::Borrowed(s) => Value::String(s.into()),
-                    std::borrow::Cow::Owned(s) => Value::String(s.into()),
-                }
-            } else {
-                match re.regex.replace(input, replacement.as_str()) {
-                    std::borrow::Cow::Borrowed(s) => Value::String(s.into()),
-                    std::borrow::Cow::Owned(s) => Value::String(s.into()),
-                }
-            }
+            Value::String(re.borrow_mut().replace_pattern(input, &replacement).into())
         }
         Value::String(pattern) => {
             let p = pattern.as_ref();
-            if replacement.contains('$') && !p.is_empty() {
+            if replacement.contains('$') {
                 if let Some(m) = input.find(p) {
                     let mut out = String::with_capacity(input.len());
                     out.push_str(&input[..m]);
@@ -222,77 +157,49 @@ pub fn string_replace(input: &str, search: &Value, replace: &Value) -> Value {
     }
 }
 
-/// Replace regex matches using a callback. Callback receives (match, g1, g2, ..., index, fullString).
+/// Replace regex matches using a callback. The callback receives
+/// `(match, p1, …, pn, index, input[, groups])` — `groups` only when the pattern has named groups.
 pub fn string_replace_regex_with_fn<F>(
     input: &str,
-    re: &TishRegExp,
+    re: &mut TishRegExp,
     invoke: &mut F,
 ) -> Result<Value, String>
 where
     F: FnMut(&[Value]) -> Result<String, String>,
 {
-    let limit = if re.flags.global { usize::MAX } else { 1 };
-    let mut result = String::new();
-    let mut last_end: usize = 0;
-    for (count, cap_result) in re.regex.captures_iter(input).enumerate() {
-        if count >= limit {
-            break;
+    let mut err: Option<String> = None;
+    let out = re.replace_with(input, |m, s| {
+        if err.is_some() {
+            return String::new();
         }
-        let caps = cap_result.map_err(|e| format!("Regex error: {}", e))?;
-        let full = caps.get(0).unwrap();
-        let match_str = full.as_str();
-        let byte_start = full.start();
-        let char_index = input[..byte_start].chars().count();
-
-        let mut args = vec![Value::String(match_str.into())];
-        for i in 1..caps.len() {
-            let val = match caps.get(i) {
-                Some(m) => Value::String(m.as_str().into()),
-                None => Value::Null,
-            };
-            args.push(val);
+        let mut args: Vec<Value> = m.captures.iter().map(opt_str).collect();
+        args.push(Value::Number(m.index as f64));
+        args.push(Value::String(s.into()));
+        if m.has_named_groups() {
+            args.push(groups_value(m));
         }
-        args.push(Value::Number(char_index as f64));
-        args.push(Value::String(input.into()));
-
-        let repl = invoke(&args)?;
-        result.push_str(&input[last_end..byte_start]);
-        result.push_str(&repl);
-        last_end = full.end();
-    }
-
-    result.push_str(&input[last_end..]);
-    Ok(Value::String(result.into()))
-}
-
-/// String.prototype.search(regexp) - returns index of first match or -1
-pub fn string_search(input: &str, regexp: &Value) -> Value {
-    match regexp {
-        Value::RegExp(re) => {
-            let re = re.borrow();
-            match re.regex.find(input) {
-                Ok(Some(m)) => {
-                    let char_index = input[..m.start()].chars().count();
-                    Value::Number(char_index as f64)
-                }
-                _ => Value::Number(-1.0),
+        match invoke(&args) {
+            Ok(r) => r,
+            Err(e) => {
+                err = Some(e);
+                String::new()
             }
         }
-        Value::String(pattern) => match TishRegExp::new(pattern, "") {
-            Ok(re) => match re.regex.find(input) {
-                Ok(Some(m)) => {
-                    let char_index = input[..m.start()].chars().count();
-                    Value::Number(char_index as f64)
-                }
-                _ => Value::Number(-1.0),
-            },
-            Err(_) => Value::Number(-1.0),
-        },
-        _ => Value::Number(-1.0),
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(Value::String(out.into())),
     }
 }
 
-/// String.prototype.split(separator, limit) - split string by regex or string
+/// `String.prototype.search(regexp)`: code-point index of the first match or -1.
+pub fn string_search(input: &str, regexp: &Value) -> Result<Value, String> {
+    let re = regexp_from_arg(regexp, "")?;
+    let i = re.borrow_mut().search(input);
+    Ok(Value::Number(i as f64))
+}
+
+/// `String.prototype.split(separator, limit)`.
 pub fn string_split(input: &str, separator: &Value, limit: Option<usize>) -> Value {
     let max = limit.unwrap_or(usize::MAX);
 
@@ -300,30 +207,12 @@ pub fn string_split(input: &str, separator: &Value, limit: Option<usize>) -> Val
         return Value::Array(Rc::new(RefCell::new(Vec::new())));
     }
 
-    // JS semantics in every branch: split the string fully, then truncate the result to `limit`.
-    // (Rust's `splitn` keeps the unsplit remainder in the last slot — that's Python-style maxsplit,
-    // not JS — so we must split fully and `truncate`. `truncate(usize::MAX)` is a no-op for the
-    // no-limit case.) This mirrors `tish_builtins::string::split_limit` /
-    // `tishlang_runtime::string_split_regex` so interp, vm, and the native backends agree.
+    // JS semantics in every branch: split the string fully, then truncate the result to `limit`
+    // (Rust's `splitn` keeps the unsplit remainder in the last slot — Python-style maxsplit).
     let mut result: Vec<Value> = match separator {
-        Value::RegExp(re) => {
-            let re = re.borrow();
-            let mut parts = Vec::new();
-            let mut last_end = 0;
-            for mat in re.regex.find_iter(input) {
-                match mat {
-                    Ok(m) => {
-                        parts.push(Value::String(input[last_end..m.start()].into()));
-                        last_end = m.end();
-                    }
-                    Err(_) => break,
-                }
-            }
-            parts.push(Value::String(input[last_end..].into()));
-            parts
-        }
-        // JS `split("")` → the string's chars with no surrounding empties (`"".split("")` → `[]`),
-        // unlike Rust's `str::split("")`. Mirrors `tish_builtins::string::split_limit`. #247
+        // @@split: captures are spliced into the result; see `TishRegExp::split`.
+        Value::RegExp(re) => re.borrow().split(input, limit).iter().map(opt_str).collect(),
+        // JS `split("")` → the string's chars with no surrounding empties (`"".split("")` → `[]`). #247
         Value::String(sep) if sep.is_empty() => input
             .chars()
             .map(|c| Value::String(c.to_string().into()))

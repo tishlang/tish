@@ -35,6 +35,8 @@ mod json;
 mod macros;
 mod shape;
 mod uri;
+#[cfg(feature = "regex")]
+pub mod regexp;
 mod value;
 mod vmref;
 
@@ -52,7 +54,10 @@ pub use compat::{
     install_clock, install_rng, next_u64, now_ms, random_f64, seed_rng, FloatExt, SingleCore,
 };
 
-pub use console_style::{format_value_styled, format_values_for_console, use_console_colors};
+pub use console_style::{
+    console_level_enabled, format_value_styled, format_values_for_console, parse_console_level,
+    use_console_colors, CONSOLE_DEBUG, CONSOLE_ERROR, CONSOLE_INFO, CONSOLE_LOG, CONSOLE_WARN,
+};
 pub use json::{
     escape_json_string_into, json_parse, json_stringify, json_stringify_into, write_json_number,
 };
@@ -73,11 +78,32 @@ pub mod sync {
 pub use value::*;
 pub use vmref::{VmReadGuard, VmRef, VmWriteGuard};
 
-/// `process.argv` for the interpreter / VM. Defaults to the host process's own `std::env::args()`,
-/// but `tish run <file> [args...]` overrides it (via [`set_process_argv`]) with a node-shaped argv
-/// `[tish-exe, <file>, args...]` so a script sees its own args — not the `run` subcommand. Compiled
-/// native binaries don't touch this; they read `std::env::args()` directly (which is already their
-/// own argv). #88
+/// `process.args`: just the user's arguments (`process.argv.slice(2)`), the same on every backend
+/// — like Deno's `Deno.args`. #778
+pub fn process_args() -> Vec<String> {
+    process_argv().into_iter().skip(2).collect()
+}
+
+/// [`process_argv`] as a Tish array value.
+pub fn process_argv_value() -> Value {
+    Value::Array(VmRef::new(
+        process_argv().into_iter().map(|s| Value::String(s.into())).collect(),
+    ))
+}
+
+/// [`process_args`] as a Tish array value.
+pub fn process_args_value() -> Value {
+    Value::Array(VmRef::new(
+        process_args().into_iter().map(|s| Value::String(s.into())).collect(),
+    ))
+}
+
+/// `process.argv`, node-shaped on every backend: `[runtime, script, ...args]`. `tish run <file>
+/// [args...]` sets `[tish-exe, <file>, args...]` (via [`set_process_argv`]) so a script sees its
+/// own args, not the `run` subcommand (#88). Compiled binaries (native, cranelift, llvm, bytecode)
+/// have no separate script, so they get `[exe, exe, ...args]` — the shape Node gives a single
+/// executable application — and `process.argv.slice(2)` / [`process_args`] mean the same thing
+/// everywhere (#778).
 #[cfg(not(feature = "portable"))]
 static PROCESS_ARGV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -94,13 +120,22 @@ pub fn set_process_argv(argv: Vec<String>) {
 pub fn set_process_argv(_argv: Vec<String>) {}
 
 /// The argv a script should see as `process.argv`: the [`set_process_argv`] override if present,
-/// else the host process's `std::env::args()`. Empty under `portable`.
+/// else the host's `std::env::args()` with the executable repeated as the script slot
+/// (`[exe, exe, ...args]`). Empty under `portable`.
 pub fn process_argv() -> Vec<String> {
     #[cfg(not(feature = "portable"))]
     {
         match PROCESS_ARGV.get() {
             Some(v) => v.clone(),
-            None => std::env::args().collect(),
+            None => {
+                let mut it = std::env::args();
+                let exe = it.next().unwrap_or_default();
+                let mut v = Vec::with_capacity(it.len() + 2);
+                v.push(exe.clone());
+                v.push(exe);
+                v.extend(it);
+                v
+            }
         }
     }
     #[cfg(feature = "portable")]
@@ -413,6 +448,15 @@ pub fn type_error(message: impl Into<String>) -> Value {
         Arc::from("message"),
         Value::String(message.into().into()),
     );
+    Value::object(e)
+}
+
+/// A catchable `SyntaxError` (`{ name: "SyntaxError", message }`), e.g. an invalid `RegExp` pattern or
+/// flags (#795). Same shape as [`type_error`] so every backend throws the same object.
+pub fn syntax_error(message: impl Into<String>) -> Value {
+    let mut e = ObjectMap::default();
+    e.insert(Arc::from("name"), Value::String("SyntaxError".into()));
+    e.insert(Arc::from("message"), Value::String(message.into().into()));
     Value::object(e)
 }
 
