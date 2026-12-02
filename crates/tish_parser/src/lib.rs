@@ -24,8 +24,22 @@ pub fn parse_with_options(source: &str, options: LexerOptions) -> Result<Program
     let lexer = Lexer::with_options(source, options);
     let tokens: Result<Vec<_>, _> = lexer.collect();
     let tokens = tokens?;
-    let mut parser = Parser::new(&tokens);
+    let mut parser = Parser::with_offside(&tokens, !options.ignore_indent);
     parser.parse_program()
+}
+
+/// Like [`parse`], and also returns the source start `(line, col)` of every statement the parser
+/// desugared (destructuring defaults, computed or numeric keys, `?.` chains, switch fall-through,
+/// prefix `++obj.x`, …). The AST of such a statement is not the syntax as written, so a tool that
+/// prints source back (the formatter) should keep those statements verbatim.
+pub fn parse_with_lowered(source: &str) -> Result<(Program, Vec<(usize, usize)>), String> {
+    let options = LexerOptions::from_env();
+    let lexer = Lexer::with_options(source, options);
+    let tokens: Result<Vec<_>, _> = lexer.collect();
+    let tokens = tokens?;
+    let mut parser = Parser::with_offside(&tokens, !options.ignore_indent);
+    let program = parser.parse_program()?;
+    Ok((program, parser.take_lowered()))
 }
 
 #[cfg(test)]
@@ -491,29 +505,38 @@ mod tests {
     }
 
     #[test]
-    fn ignore_indent_drops_indentation_induced_block() {
-        // A leading-indented line makes the lexer open an indent level, so the parser wraps
-        // `a()` in a `Block` — the kind of stray, indentation-driven nesting that can give
-        // transpiled JS the wrong lexical scope. Ignoring indentation removes that wrapper.
-        let src = "  a()\nb()\n";
+    fn offside_rule_makes_indented_body_a_block() {
+        // #779: a braceless body on the following, deeper-indented lines is a block that ends at
+        // the dedent; with indentation ignored only the first statement is the body (JS-style).
+        let src = "if (x)\n  a()\n  b()\nc()\n";
 
         let normal = parse(src).expect("parse normal");
-        assert!(
-            matches!(normal.statements.first(), Some(Statement::Block { .. })),
-            "indentation should wrap a() in a Block, got: {:?}",
-            normal.statements
-        );
+        assert_eq!(normal.statements.len(), 2, "if + c(): {:?}", normal.statements);
+        match &normal.statements[0] {
+            Statement::If { then_branch, .. } => match then_branch.as_ref() {
+                Statement::Block { statements, .. } => assert_eq!(statements.len(), 2),
+                other => panic!("expected a Block body, got {other:?}"),
+            },
+            other => panic!("expected If, got {other:?}"),
+        }
 
         let ignored = parse_with_options(src, LexerOptions { ignore_indent: true })
             .expect("parse ignored");
-        assert!(
-            ignored
-                .statements
-                .iter()
-                .all(|s| matches!(s, Statement::ExprStmt { .. })),
-            "with indentation ignored, both calls are flat expression statements, got: {:?}",
-            ignored.statements
-        );
+        assert_eq!(ignored.statements.len(), 3, "if a(); b(); c(): {:?}", ignored.statements);
+    }
+
+    #[test]
+    fn offside_rule_ignores_continuation_lines_and_brackets() {
+        // Indentation inside (), [], {} and on continuation lines never opens or closes a block.
+        let src = "fn f()\n  let o = {\n      a: 1,\n    b: [\n  2]\n  }\n  g(o,\n        1)\nh()\n";
+        let p = parse(src).expect("parse");
+        assert_eq!(p.statements.len(), 2, "fn + h(): {:?}", p.statements);
+    }
+
+    #[test]
+    fn leading_indent_without_header_is_not_a_block() {
+        let p = parse("  a()\nb()\n").expect("parse");
+        assert!(p.statements.iter().all(|s| matches!(s, Statement::ExprStmt { .. })));
     }
 
     /// `(…)` in a type is a group unless `=>` follows: `(A | B)[]` is an array of a union,

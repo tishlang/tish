@@ -1,0 +1,30 @@
+// Off-side rule (#779): a body that starts on a new line, indented deeper than its header, is a
+// block that ends at the first line indented less than the body. A braceless `fn` body must not
+// swallow the rest of the file.
+fn add(a, b)
+  let s = a + b
+  return s
+
+fn classify(n)
+  if (n < 0)
+    return "negative"
+  else if (n === 0)
+    return "zero"
+  return "positive"
+
+let total = 0
+for (let i = 0; i < 4; i++)
+  if (i % 2 === 0)
+    total += i
+  total += 10
+
+let w = 0
+while (w < 3)
+  w++
+
+const double = (x) =>
+  x * 2
+
+console.log(add(2, 3), classify(-1), classify(0), classify(5))
+console.log(total, w, double(21))
+console.log("top level still runs")

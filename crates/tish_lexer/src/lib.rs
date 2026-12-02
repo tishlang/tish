@@ -1,7 +1,8 @@
-//! Tish lexer with indent normalization and tab/space handling.
+//! Tish lexer.
 //!
-//! Normalizes tabs and spaces to a single indent level so both styles work.
-//! Emits virtual Indent/Dedent tokens for optional-brace blocks.
+//! Leading whitespace is skipped. Indentation blocks are decided by the parser from token
+//! positions (the off-side rule, #779), so no virtual `Indent`/`Dedent` tokens are emitted;
+//! the token kinds remain for API compatibility.
 
 mod token;
 
@@ -72,7 +73,6 @@ pub struct Lexer<'a> {
     jsx_depth: i32,
     jsx_child_brace_depth: i32,
     jsx_in_closing_tag: bool,
-    ignore_indent: bool,
     /// Kind of the last emitted significant token, for `<` disambiguation: after a *value* position
     /// (ident, `)`, `]`, literal) a `<` is a comparison / generic-args opener (`Lt`), never a JSX tag.
     last_significant_kind: Option<TokenKind>,
@@ -85,7 +85,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Create a lexer with explicit options, bypassing the environment.
-    pub fn with_options(source: &'a str, options: LexerOptions) -> Self {
+    pub fn with_options(source: &'a str, _options: LexerOptions) -> Self {
         Self {
             chars: source.chars().peekable(),
             pos: 0,
@@ -102,7 +102,6 @@ impl<'a> Lexer<'a> {
             jsx_depth: 0,
             jsx_child_brace_depth: 0,
             jsx_in_closing_tag: false,
-            ignore_indent: options.ignore_indent,
             last_significant_kind: None,
         }
     }
@@ -565,35 +564,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn emit_indent_or_dedent(&mut self, level: usize) -> Option<Token> {
-        let top = *self.indent_stack.last().unwrap();
-        let start = self.span_start();
-
-        if level > top {
-            self.indent_stack.push(level);
-            Some(Token {
-                kind: TokenKind::Indent,
-                span: Span { start, end: start },
-                literal: None,
-            })
-        } else if level < top {
-            while self.indent_stack.len() > 1 && *self.indent_stack.last().unwrap() > level {
-                self.indent_stack.pop();
-                self.pending_dedents.push_back(Token {
-                    kind: TokenKind::Dedent,
-                    span: Span { start, end: start },
-                    literal: None,
-                });
-            }
-            if *self.indent_stack.last().unwrap_or(&0) != level {
-                self.indent_stack.push(level);
-            }
-            self.pending_dedents.pop_front()
-        } else {
-            None
-        }
-    }
-
     pub fn next_token(&mut self) -> Result<Option<Token>, String> {
         let tok = self.next_token_inner()?;
         if let Some(t) = &tok {
@@ -619,17 +589,10 @@ impl<'a> Lexer<'a> {
 
         if self.at_line_start {
             self.at_line_start = false;
-            // Always consume the leading whitespace; only *emit* Indent/Dedent when indentation
-            // is significant. With `ignore_indent`, the level is discarded so the indent stack
-            // stays at `[0]` and no virtual tokens are produced (brace-only blocks).
-            let level = self.read_indent_level();
-            if !self.ignore_indent
-                && (level > 0 || self.peek().map(|c| c != '\n').unwrap_or(false))
-            {
-                if let Some(tok) = self.emit_indent_or_dedent(level) {
-                    return Ok(Some(tok));
-                }
-            }
+            // Indentation blocks are decided by the parser from token positions (the off-side
+            // rule, #779), so leading whitespace is just skipped here; no virtual `Indent`/`Dedent`
+            // tokens are emitted (they used to appear only for the first line of a file).
+            let _ = self.read_indent_level();
         }
 
         self.skip_whitespace();
@@ -1131,38 +1094,23 @@ mod tests {
         );
     }
 
-    /// A leading-indented line is what actually drives the lexer to emit virtual tokens:
-    /// `  a()` opens an indent level (Indent) and the dedented `b()` closes it (Dedent).
-    const INDENTED_SRC: &str = "  a()\nb()\n";
-
+    /// Indentation is decided by the parser (off-side rule, #779): the lexer never emits virtual
+    /// `Indent`/`Dedent` tokens, with or without `ignore_indent`.
     #[test]
-    fn default_options_still_emit_indent_and_dedent() {
-        let tokens: Vec<_> = Lexer::with_options(INDENTED_SRC, LexerOptions::default())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::Indent),
-            "expected an Indent token in the default (indentation-significant) mode"
-        );
-        assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::Dedent),
-            "expected a Dedent token in the default (indentation-significant) mode"
-        );
-    }
-
-    #[test]
-    fn ignore_indent_emits_no_virtual_tokens() {
-        let tokens: Vec<_> =
-            Lexer::with_options(INDENTED_SRC, LexerOptions { ignore_indent: true })
+    fn no_virtual_indent_tokens() {
+        let src = "  a()\nb()\nif (x)\n  c()\n";
+        for opts in [LexerOptions::default(), LexerOptions { ignore_indent: true }] {
+            let tokens: Vec<_> = Lexer::with_options(src, opts)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-        assert!(
-            !tokens
-                .iter()
-                .any(|t| matches!(t.kind, TokenKind::Indent | TokenKind::Dedent)),
-            "expected no Indent/Dedent with ignore_indent, got: {:?}",
-            tokens.iter().map(|t| t.kind).collect::<Vec<_>>()
-        );
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::Indent | TokenKind::Dedent)),
+                "unexpected Indent/Dedent: {:?}",
+                tokens.iter().map(|t| t.kind).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
