@@ -19,19 +19,19 @@ Tish is a minimal JS/TS-like language: same source runs in a **tree-walking inte
 
 ## Syntax (compact)
 
-**Keywords:** `fn` / `function`, `let`, `const`, `if` `else`, `while`, `do` `while`, `for`, `switch` `case` `default`, `return` `break` `continue`, `try` `catch` `throw`, `async` `await`, `import` `export`, `new`, `typeof`, `void`, `true` `false` `null`.
+**Keywords:** `fn` / `function`, `let`, `const`, `if` `else`, `while`, `do` `while`, `for`, `switch` `case` `default`, `return` `break` `continue`, `try` `catch` `throw`, `async` `await`, `import` `export`, `new`, `typeof`, `void`, `true` `false` `null`. Keywords are ordinary names after `.` / `?.` and as object keys (`p.catch(f)`, `Symbol.for(k)`, `{ default: 1 }`).
 
-**Literals:** numbers (decimal, scientific `1.5e-3`/`2E+3`, and radix `0xff`/`0o17`/`0b1010` with optional `_` separators); strings `"`/`'` (escapes `\n` `\r` `\t` `\\` `\"` `\'`); arrays `[]`; objects `{ k: v }` (fixed keys at parse time); template literals `` `x ${e} y` ``; JSX supported in lexer.
+**Literals:** numbers (decimal, scientific `1.5e-3`/`2E+3`, and radix `0xff`/`0o17`/`0b1010` with optional `_` separators); strings `"`/`'` (escapes `\n` `\r` `\t` `\\` `\"` `\'`); arrays `[]`; objects `{ k: v }`, numeric keys `{ 1: v }` and computed keys `{ [k]: v }`; template literals `` `x ${e} y` ``; JSX supported in lexer.
 
-**Operators:** `+` (add/concat), `-` `*` `/` `%` `**`; bitwise `&` `|` `^` `~` `<<` `>>` `>>>` (JS 32-bit int semantics — `ToInt32`/`ToUint32` modulo 2³², not saturating); compare `<` `<=` `>` `>=`; logical `&&` `||` `!`; ternary `? :`; `??`; `?.`; compound assign `+=` `-=` …; postfix `++` `--` on identifiers.
+**Operators:** `+` (add/concat), `-` `*` `/` `%` `**`; bitwise `&` `|` `^` `~` `<<` `>>` `>>>` (JS 32-bit int semantics — `ToInt32`/`ToUint32` modulo 2³², not saturating); compare `<` `<=` `>` `>=`; logical `&&` `||` `!`; ternary `? :`; `??`; `?.`; compound assign `+=` `-=` …; prefix and postfix `++` `--` (a line break before `++`/`--` starts a new statement, as in JS); optional member, index and call `a?.b`, `a?.[k]`, `f?.(x)` (`null` when the base is `null`).
 
-**Functions:** `fn name(a, b) { … }`, single-expr body `fn f(x) = x * 2`, arrows `let g = (a, b) => a + b`, `async fn …` with `await`.
+**Functions:** `fn name(a, b) { … }`, single-expr body `fn f(x) = x * 2`, arrows `let g = (a, b) => a + b`, `async fn …` with `await` (calling an `async fn` returns a `Promise`). Parameter and destructuring defaults: `fn f(a, { b = 2 } = {})`, `const [x = 1] = xs` — a default applies when the value is `null` or missing (Tish has no `undefined`).
 
 **Entry point (`main`):** a program is its top-level statements (module semantics) — they run top to bottom. As a convenience for compiled-language habits, if the top level declares a `main` function (`fn main` / `async fn main`) and never calls it itself, tish **auto-invokes `main()`** after the top-level statements (so `fn main() { serve(8080, handler) }` on its own actually runs). Auto-invocation is suppressed if you already call `main()` yourself. Consistent across every backend (interpreter, VM, native, JS). This is a tish convention — plain JavaScript does not auto-call `main`.
 
-**Control flow:** `if`/`else`, `while`, `do`/`while`, C-style `for` (comma-separated init declarators: `for (let i = 0, n = len; …)`), `for (let|const x of …)` over arrays, strings, and **iterators** (e.g. `Map`/`Set` `.values()` / `.keys()` / `.entries()`), `switch`, `try`/`catch`.
+**Control flow:** `if`/`else`, `while`, `do`/`while`, C-style `for` (comma-separated init declarators: `for (let i = 0, n = len; …)`), `for (let|const x of …)` over arrays, strings, and **iterators** (e.g. `Map`/`Set` `.values()` / `.keys()` / `.entries()`), `for (const [k, v] of …)` / `for (const { a } of …)` destructuring, `switch` (JS fall-through: a `case` without `break` continues into the next; `default` may appear anywhere), `try`/`catch`/`finally` (the catch binding is optional: `catch { … }`). Timers and promise handlers left pending when the script ends still run before the program exits, as in JS.
 
-**Blocks:** `{ … }` **or** indentation (lexer emits `Indent`/`Dedent`). **1 tab = 1 level; 2 spaces = 1 level.** **Debug:** set **`TISH_IGNORE_INDENT=1`** (or `tish dump-ast --ignore-indent`) to ignore indentation and delimit blocks by braces only — handy for isolating whether a nested-block transpilation issue comes from indentation grouping.
+**Blocks:** `{ … }` **or** indentation (the off-side rule, as in Python): after a header that takes a body (`if (c)`, `else`, `while (c)`, `for (…)`, `fn f()`, …), the following lines indented deeper than the header's line form the body, which ends at the first line that is not. A header followed by a statement on the same line takes just that statement. Continuation lines inside `(…)` / `[…]` / `{…}` don't count. **Debug:** set **`TISH_IGNORE_INDENT=1`** (or `tish dump-ast --ignore-indent`) to ignore indentation and delimit blocks by braces only — handy for isolating whether a nested-block issue comes from indentation grouping.
 
 **Modules:** `import { a } from 'http'`; native `tish:fs`, `tish:http`, `tish:process`, `tish:ws`, etc. (Rust backend only). **`cargo:…`** — import Rust crates by Cargo package name, e.g. `import { to_string } from 'cargo:tish_serde_json'`. Requires project `package.json` → `tish.rustDependencies` to declare the same key (version string or **`path`** to a local crate). The crate you list in `rustDependencies` must expose each imported name as **`pub fn {snake_case}(args: &[Value]) -> Value`** (using `tishlang_runtime::Value`). **Phase 1 (today):** use **`tishlang-cargo-bindgen`** (`tishlang_cargo_bindgen`): from **`package.json`** it reads **`tish.rustDependencies`** (path to the glue crate), reads the **upstream** crate + semver from that glue crate’s **`Cargo.toml`** if present, otherwise from the **project root** **`Cargo.toml`** (registry deps in **`[dependencies]`** / **`[dev-dependencies]`**; **`tishlang_core`** path deps are skipped), then runs **`cargo metadata`** on the upstream, scans **`src/**/*.rs`** with **`syn`**, classifies matching **`pub fn`** signatures, and writes the glue **`Cargo.toml`**. Use **`--tishlang-runtime-path`** (or env) so glue **`tishlang_runtime`** matches **`tish build`**; a crates.io **`tishlang_runtime`** line in glue can pull a second **`tishlang_core`** and break with conflicting **`Value`** types. You can still pass **`--dependency`** / **`--out-dir`** for non-`package.json` flows (see **`tish-cargo-example`** / `npm run gen:bindings`). **Phase 2 (planned):** `tish build` may invoke the same generator automatically so you can skip the separate CLI step. Not supported in the tree-walking interpreter, bytecode VM, or JS output — use **`tish:`** npm native modules there instead. **`tish:polars`** is available when the embedder registers [`tish-polars`](https://github.com/tishlang/tish-polars) via `Evaluator::with_modules` (for example the `tish-polars-run` binary); it exports `Polars` like `import { Polars } from 'tish:polars'`. **`@tishlang/waterui`** (and **`tish:waterui`**) register the same native module when the embedder includes [`@tishlang/waterui`](https://github.com/tishlang/tish-waterui) / `tish-waterui-run`; use `import { version } from '@tishlang/waterui'` or `from 'tish:waterui'`. **`@tishlang/pg`** (package in this repo under `npm/pg`) wraps the **`cargo:tish_pg`** native module from the **`tishlang_pg`** crate; use `import { connect, prepare, queryPrepared } from '@tishlang/pg'` when the **`tish`** binary is built with the **`pg`** feature (default **`full`**). **`tish:winint`** is registered by [`tish-shadertoy-run`](https://github.com/tishlang/tish-shadertoy) alongside **`tish:shadertoy`**; it currently exports `version` (the local `tish-winint` workspace crate). Like other native crates, this applies to the **Rust native backend** / host binaries, not Cranelift-only or JS output alone.
 
@@ -45,7 +45,7 @@ Tish is a minimal JS/TS-like language: same source runs in a **tree-walking inte
 
 - **Lexical scope** for `let`/`const`: block bodies (`{ … }`), `if`/`else`/`loop` bodies, `catch`, and function bodies each introduce bindings; an inner name can **shadow** an outer one, and the outer binding is visible again after the inner scope ends (see `tests/core/scopes.tish`). **Closures** close over lexical environments as usual.
 - **Not** the full ECMAScript binding rules: there is **no `var`**, so no `var`-style hoisting to the whole function/script. Tish also does **not** implement ECMAScript’s **`let`/`const` temporal dead zone** (the spec phase where a binding exists but must not be read before its initializer). Tish uses a **source-order, lexical-frame** model instead: think “declaration runs where it appears,” not “hoisted to block top + TDZ.” Implementations may report errors for invalid use-before-declaration without matching JS TDZ wording.
-- `const` cannot be reassigned (runtime error).
+- `const` cannot be reassigned: `TypeError: Assignment to constant variable.` on every backend.
 - `void expr` evaluates `expr` and returns `null`.
 - **`new`:** Parsed like JavaScript (`new` chains, optional `(...)` with spread). On **VM**, **interpreter**, and **native Rust** output, construction uses host **`construct`** / `__construct` (not full ECMA `[[Construct]]`: no `this`, no prototypes). **`tish build --target js`** emits the engine’s **`new`**. There is still **no `class`**, so idiomatic Tish rarely uses `new`; see [ecma-alignment.md](ecma-alignment.md) and the [Tish vs JavaScript](https://tishlang.com/docs/language/vs-javascript) site page for limitations.
 
@@ -53,7 +53,7 @@ Tish is a minimal JS/TS-like language: same source runs in a **tree-walking inte
 
 ## Builtins (core)
 
-- **Console:** `log`, `info`, `debug`, `warn`, `error`. Filter with env **`TISH_LOG_LEVEL`**: `debug` | `info` | `log` (default) | `warn` | `error`.
+- **Console:** `log`, `info`, `debug`, `warn`, `error`. Filter with env **`TISH_LOG_LEVEL`**: `debug` | `info` | `log` (default) | `warn` | `error` (or `0`–`4`) — the same on the interpreter, VM and native output; `--target js` uses the host engine's console unfiltered.
 - **Math:** `abs`, `sqrt`, `min`, `max`, `floor`, `ceil`, `round`, …
 - **JSON:** `parse`, `stringify`
 - **URI:** `encodeURI`, `decodeURI`
@@ -62,6 +62,8 @@ Tish is a minimal JS/TS-like language: same source runs in a **tree-walking inte
 - **Symbol:** `Symbol(description?)`, `Symbol.for(key)`, `Symbol.keyFor(sym)` — primitive symbols and a global registry for `for` / `keyFor`. **`new Symbol(...)`** is accepted on native / VM paths and delegates like `Symbol(...)` (not a spec-accurate `TypeError`). Symbol values stringify for display; **`JSON.stringify`** omits symbol keys on objects and encodes symbol *values* as JSON `null`. **`Object.keys` / `values` / `entries`** enumerate string-keyed properties only.
 - **Number:** `n.toFixed(digits?)` → string (0–20 digits)
 - **Object:** `keys`, `values`, `entries`
+- **Map / Set:** `new Map(iterable?)` / `new Set(iterable?)`; `get` `set` `has` `delete` `clear` `size`, `keys` / `values` / `entries`, `forEach(cb(value, key, collection))`; iterable with `for..of` and spread. **`WeakMap` / `WeakSet`:** `get` `set` `has` `delete` / `add` `has` `delete` with object keys (a primitive key throws `TypeError`); entries are held strongly.
+- **RegExp:** ECMAScript syntax and semantics (lookbehind, named groups, `\p{…}` with `u`, flags `gimsuyv`; `d` is accepted but match results have no `indices`), `exec` / `test` / `lastIndex`, and `match` / `matchAll` / `replace` / `replaceAll` / `search` / `split` with regexes, on every backend (needs the `regex` feature).
 - **Array:** usual methods (`map`, `filter`, `reduce`, `slice`, `push`, `pop`, …)
 - **String (instance):** `length`; `indexOf` / `lastIndexOf` (optional second index; character positions, see note); `includes`; `slice`; `substring`; `split`; `trim`; `toUpperCase` / `toLowerCase`; `startsWith` / `endsWith`; `replace` / `replaceAll`; `charAt` / `charCodeAt`; `repeat`; `padStart` / `padEnd`
 - **String (global):** `String.fromCharCode(…)`
@@ -95,7 +97,7 @@ Two backends share the same `serve` API and can be produced from one source:
 
 Both backends are guarded in CI (`scripts/test_serve_smoke.sh` / the *Native smoke* workflow) against static, JSON, and dynamic routes.
 
-**Top-level `await`:** supported by the interpreter (`tish run …`, module programs) and inside an `async fn main` entry (which the native backend lowers to the generated binary's `async fn main`). The interpreter cannot yet `await` a *user* async function's result — use `await` on the built-in promises (`fetch`, `reader.read()`, …).
+**Top-level `await`:** supported by `tish run …` (VM and interpreter, module programs) and inside an `async fn main` entry (which the native backend lowers to the generated binary's `async fn main`). Calling an `async fn` returns a `Promise` on every backend, so `.then` / `.catch` / `.finally` / `Promise.all` work on user async functions. `await` blocks until the promise settles, so code after an `await` runs before pending `.then` handlers that JS would run first.
 
 **See also:** [`tish_runtime/tests/fetch_readable_stream.rs`](https://github.com/tishlang/tish/blob/main/crates/tish_runtime/tests/fetch_readable_stream.rs) (chunked client body over `getReader()`).
 
@@ -105,13 +107,13 @@ Both backends are guarded in CI (`scripts/test_serve_smoke.sh` / the *Native smo
 
 | Flag | Enables |
 |------|---------|
-| `http` | `fetch`, `fetchAll`, `serve`, `Promise`, timers |
+| `http` | `fetch`, `fetchAll`, `serve`; also enables `timers` (`Promise` is always available) |
 | `fs` | `readFile`, `writeFile`, `readDir`, `mkdir` |
-| `process` | `process.exit`, `env`, `argv`, `cwd`, `exec`/`execFile` (exit code), `execCapture`/`execFileCapture` (→ `{ code, stdout, stderr }`) |
+| `process` | `process.exit`, `env`, `argv` (`[exe, script, ...args]` like node; a built binary has `[exe, exe, ...args]`), `args` (just the user arguments, everywhere), `cwd`, `exec`/`execFile` (exit code), `execCapture`/`execFileCapture` (→ `{ code, stdout, stderr }`) |
 | `regex` | `RegExp` |
 | `full` | all of the above |
 
-Build: `cargo build --features full`. CLI artifact output: `tish build … --feature http` (etc.).
+Build: `cargo build --features full`. CLI artifact output: `tish build … --feature http` (etc.). `tish run` / `test` / `repl` take the same `--feature` flags to **restrict** a script (omit = every capability compiled into `tish`), on the VM and the interpreter alike.
 
 ---
 
@@ -271,7 +273,7 @@ serve(8080, handleRequest)
 
 ## Roadmap: checked types (Phase 2)
 
-**Today:** a **gradual type checker** (`tishlang_compile::check_program`, in `crates/tish_compile/src/check.rs`) runs in `tish build` behind **`TISH_CHECK`** (`=warn` prints `line:col` diagnostics, `=error` blocks the build; off by default). It flags *provable* annotation violations — wrong-typed initializers, returns, reassignments, call arguments, and struct-literal fields — and is gradual, so anything it can't prove (dynamic values, unsignatured calls, `any`, unannotated locals) is never flagged (zero corpus false positives). Also exposed as **`tish build --check warn|error`** and as live **`tish-lsp`** diagnostics in editors. **Next:** a dedicated `Ty` IR for real unions/narrowing; turning the codegen unbox-`panic!`s into compile-time errors for checked code; richer navigation on `: Foo`. (`interface` with **structural** matching — including `extends`, which desugars to an intersection of the parents — has shipped; see **Type-only syntax** above.) Generics, declaration merging, and full ECMAScript type compatibility stay **out of scope** until spelled out here. Keep **`tree-sitter-tish`** in sync when the grammar surface changes. Full status: **[type-system-roadmap.md](type-system-roadmap.md)**.
+**Today:** a **gradual type checker** (`tishlang_compile::check_program`, in `crates/tish_compile/src/check.rs`) runs in `tish build` (every target) behind **`TISH_CHECK`** (`=warn` prints `line:col` diagnostics, `=error` blocks the build; off by default). It flags *provable* annotation violations — wrong-typed initializers, returns, reassignments, call arguments, and struct-literal fields — and is gradual, so anything it can't prove (dynamic values, unsignatured calls, `any`, unannotated locals) is never flagged (zero corpus false positives). Also exposed as **`tish build --check warn|error`** and as live **`tish-lsp`** diagnostics in editors. **Next:** a dedicated `Ty` IR for real unions/narrowing; turning the codegen unbox-`panic!`s into compile-time errors for checked code; richer navigation on `: Foo`. (`interface` with **structural** matching — including `extends`, which desugars to an intersection of the parents — has shipped; see **Type-only syntax** above.) Generics, declaration merging, and full ECMAScript type compatibility stay **out of scope** until spelled out here. Keep **`tree-sitter-tish`** in sync when the grammar surface changes. Full status: **[type-system-roadmap.md](type-system-roadmap.md)**.
 
 ---
 
