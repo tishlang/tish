@@ -10,7 +10,7 @@ fn get_num(v: &Value) -> f64 {
 }
 
 pub fn console_debug(args: &[Value]) -> Result<Value, String> {
-    if get_log_level() == 0 {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_DEBUG) {
         let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
         println!("{}", parts.join(" "));
     }
@@ -18,7 +18,7 @@ pub fn console_debug(args: &[Value]) -> Result<Value, String> {
 }
 
 pub fn console_info(args: &[Value]) -> Result<Value, String> {
-    if get_log_level() <= 1 {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_INFO) {
         let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
         println!("{}", parts.join(" "));
     }
@@ -26,7 +26,7 @@ pub fn console_info(args: &[Value]) -> Result<Value, String> {
 }
 
 pub fn console_log(args: &[Value]) -> Result<Value, String> {
-    if get_log_level() <= 2 {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_LOG) {
         let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
         println!("{}", parts.join(" "));
     }
@@ -34,7 +34,7 @@ pub fn console_log(args: &[Value]) -> Result<Value, String> {
 }
 
 pub fn console_warn(args: &[Value]) -> Result<Value, String> {
-    if get_log_level() <= 3 {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_WARN) {
         let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
         eprintln!("{}", parts.join(" "));
     }
@@ -45,13 +45,6 @@ pub fn console_error(args: &[Value]) -> Result<Value, String> {
     let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
     eprintln!("{}", parts.join(" "));
     Ok(Value::Null)
-}
-
-fn get_log_level() -> u8 {
-    std::env::var("TISH_LOG_LEVEL")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2)
 }
 
 pub fn parse_int(args: &[Value]) -> Result<Value, String> {

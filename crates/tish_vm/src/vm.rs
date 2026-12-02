@@ -373,12 +373,8 @@ fn get_builtin_export(enabled: &HashSet<String>, spec: &str, export_name: &str) 
             "execFileCapture" => Some(Value::native(|args: &[Value]| {
                 tishlang_runtime::process_exec_file_capture(args)
             })),
-            "argv" => Some(Value::Array(VmRef::new(
-                tishlang_core::process_argv()
-                    .into_iter()
-                    .map(|s| Value::String(s.into()))
-                    .collect(),
-            ))),
+            "argv" => Some(tishlang_core::process_argv_value()),
+            "args" => Some(tishlang_core::process_args_value()),
             "env" => Some(value_object_from_map(
                 std::env::vars()
                     .map(|(k, v)| (Arc::from(k.as_str()), Value::String(v.into())))
@@ -412,15 +408,8 @@ fn get_builtin_export(enabled: &HashSet<String>, spec: &str, export_name: &str) 
                         tishlang_runtime::process_exec_file_capture(args)
                     }),
                 );
-                m.insert(
-                    "argv".into(),
-                    Value::Array(VmRef::new(
-                        tishlang_core::process_argv()
-                            .into_iter()
-                            .map(|s| Value::String(s.into()))
-                            .collect(),
-                    )),
-                );
+                m.insert("argv".into(), tishlang_core::process_argv_value());
+                m.insert("args".into(), tishlang_core::process_args_value());
                 m.insert(
                     "env".into(),
                     value_object_from_map(
@@ -557,36 +546,52 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     console.insert(
         "debug".into(),
         Value::native(|args: &[Value]| {
-            let s =
-                tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
-            vm_log(&s);
+            if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_DEBUG) {
+                let s = tishlang_core::format_values_for_console(
+                    args,
+                    tishlang_core::use_console_colors(),
+                );
+                vm_log(&s);
+            }
             Value::Null
         }),
     );
     console.insert(
         "log".into(),
         Value::native(|args: &[Value]| {
-            let s =
-                tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
-            vm_log(&s);
+            if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_LOG) {
+                let s = tishlang_core::format_values_for_console(
+                    args,
+                    tishlang_core::use_console_colors(),
+                );
+                vm_log(&s);
+            }
             Value::Null
         }),
     );
     console.insert(
         "info".into(),
         Value::native(|args: &[Value]| {
-            let s =
-                tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
-            vm_log(&s);
+            if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_INFO) {
+                let s = tishlang_core::format_values_for_console(
+                    args,
+                    tishlang_core::use_console_colors(),
+                );
+                vm_log(&s);
+            }
             Value::Null
         }),
     );
     console.insert(
         "warn".into(),
         Value::native(|args: &[Value]| {
-            let s =
-                tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
-            vm_log_err(&s);
+            if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_WARN) {
+                let s = tishlang_core::format_values_for_console(
+                    args,
+                    tishlang_core::use_console_colors(),
+                );
+                vm_log_err(&s);
+            }
             Value::Null
         }),
     );
@@ -857,6 +862,14 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
         "Map".into(),
         tishlang_builtins::collections::map_constructor_value(),
     );
+    g.insert(
+        "WeakMap".into(),
+        tishlang_builtins::collections::weak_map_constructor_value(),
+    );
+    g.insert(
+        "WeakSet".into(),
+        tishlang_builtins::collections::weak_set_constructor_value(),
+    );
 
     for (name, ctor) in [
         (
@@ -1063,15 +1076,8 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
             "execFileCapture".into(),
             Value::native(|args: &[Value]| tishlang_runtime::process_exec_file_capture(args)),
         );
-        process_obj.insert(
-            "argv".into(),
-            Value::Array(VmRef::new(
-                tishlang_core::process_argv()
-                    .into_iter()
-                    .map(|s| Value::String(s.into()))
-                    .collect(),
-            )),
-        );
+        process_obj.insert("argv".into(), tishlang_core::process_argv_value());
+        process_obj.insert("args".into(), tishlang_core::process_args_value());
         process_obj.insert(
             "env".into(),
             value_object_from_map(
@@ -1169,10 +1175,10 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
         );
     }
 
+    // `Promise` is a language builtin, not a sandboxed capability: async functions settle one
+    // (#791), so it is in scope whenever the promise runtime is compiled in, like `RegExp` below.
     #[cfg(any(feature = "http", feature = "promise"))]
-    if promise_allowed(enabled) {
-        g.insert("Promise".into(), tishlang_runtime::promise_object());
-    }
+    g.insert("Promise".into(), tishlang_runtime::promise_object());
 
     // `RegExp(pattern, flags)` constructor. A language feature (not a sandboxed capability),
     // so it's available whenever the `regex` feature is compiled — matching the interpreter.
@@ -1888,6 +1894,18 @@ impl Vm {
         stack.push(v);
         *ip = catch_ip;
         Ok(())
+    }
+
+    /// Finish the program the way JS does after its main script: run settled `.then` handlers and
+    /// pending timers until nothing is left (#789). CLI-style entry points call this once after
+    /// [`Self::run`]; GUI hosts and servers pump timers from their own loops instead.
+    pub fn run_event_loop(&mut self) {
+        #[cfg(any(feature = "timers", feature = "promise"))]
+        if cap_allows(self.capabilities.as_ref(), "timers")
+            || cap_allows(self.capabilities.as_ref(), "http")
+        {
+            tishlang_runtime::run_event_loop();
+        }
     }
 
     pub fn run(&mut self, chunk: &Chunk) -> Result<Value, String> {
@@ -4779,6 +4797,14 @@ fn get_member(obj: &Value, key: &Arc<str>) -> Result<Value, String> {
                 "replaceAll" => make_native_fn(move |args: &[Value]| {
                     let search = args.first().unwrap_or(&Value::Null);
                     let replacement = args.get(1).unwrap_or(&Value::Null);
+                    #[cfg(feature = "regex")]
+                    if matches!(search, Value::RegExp(_)) {
+                        return tishlang_runtime::string_replace_all(
+                            &Value::String(s_clone.clone()),
+                            search,
+                            replacement,
+                        );
+                    }
                     str_builtins::replace_all(&Value::String(s_clone.clone()), search, replacement)
                 }),
                 #[cfg(feature = "regex")]
@@ -4879,8 +4905,16 @@ fn get_member(obj: &Value, key: &Arc<str>) -> Result<Value, String> {
                 }))
             }
             // Properties mirror the interpreter (eval.rs get_prop RegExp arm) exactly.
-            "source" => Ok(Value::String(re.borrow().source.clone().into())),
+            "toString" => {
+                let rc = re.clone();
+                Ok(Value::native(move |_args: &[Value]| {
+                    Value::String(rc.borrow().to_js_string().into())
+                }))
+            }
+            "source" => Ok(Value::String(re.borrow().display_source().into())),
             "flags" => Ok(Value::String(re.borrow().flags_string().into())),
+            "hasIndices" => Ok(Value::Bool(re.borrow().flags.has_indices)),
+            "unicodeSets" => Ok(Value::Bool(re.borrow().flags.unicode_sets)),
             "lastIndex" => Ok(Value::Number(re.borrow().last_index as f64)),
             "global" => Ok(Value::Bool(re.borrow().flags.global)),
             "ignoreCase" => Ok(Value::Bool(re.borrow().flags.ignore_case)),
@@ -4902,6 +4936,12 @@ fn get_member(obj: &Value, key: &Arc<str>) -> Result<Value, String> {
                 let pc = Arc::clone(p);
                 Ok(Value::native(move |args| {
                     tishlang_runtime::promise_instance_catch(&pc, args)
+                }))
+            }
+            "finally" => {
+                let pc = Arc::clone(p);
+                Ok(Value::native(move |args| {
+                    tishlang_runtime::promise_instance_finally(&pc, args)
                 }))
             }
             _ => Err(format!("Property '{}' not found", key)),
@@ -4955,6 +4995,11 @@ fn set_member(obj: &Value, key: &Arc<str>, val: Value) -> Result<(), String> {
                 return Ok(());
             }
             Err(format!("Cannot set property of {}", obj.type_name()))
+        }
+        #[cfg(feature = "regex")]
+        Value::RegExp(re) if key.as_ref() == "lastIndex" => {
+            re.borrow_mut().last_index = tishlang_runtime::regexp_last_index_from(&val);
+            Ok(())
         }
         _ => Err(format!("Cannot set property of {}", obj.type_name())),
     }

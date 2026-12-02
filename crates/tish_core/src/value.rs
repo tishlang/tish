@@ -63,7 +63,7 @@ impl TishSymbol {
 }
 
 #[cfg(feature = "regex")]
-use fancy_regex::Regex;
+pub use crate::regexp::{RegExpFlags, TishRegExp};
 
 /// Native function signature.
 ///
@@ -213,6 +213,15 @@ pub trait TishPromise: Send + Sync + 'static {
         None
     }
 
+    /// Whether this promise settles without any more Tish code running: an I/O request, a
+    /// worker thread or a deadline will settle it. `false` for a `Promise(executor)` that is
+    /// still waiting for program code (a timer, another handler) to call `resolve`/`reject`.
+    /// The end-of-program event loop blocks only on promises that answer `true`, so a promise
+    /// nothing will ever settle lets the program exit, as in JS.
+    fn settles_on_its_own(&self) -> bool {
+        true
+    }
+
     /// Register a callback to run exactly once when this promise settles (issue #702).
     ///
     /// `Promise.race` / `Promise.any` / `Promise.allSettled` use this to wait on N
@@ -235,170 +244,6 @@ pub trait TishPromise: Send + Sync + 'static {
             let r = self.block_until_settled();
             on_settled(r);
         });
-    }
-}
-
-/// JavaScript RegExp flags
-#[cfg(feature = "regex")]
-#[derive(Debug, Clone, Default)]
-pub struct RegExpFlags {
-    pub global: bool,
-    pub ignore_case: bool,
-    pub multiline: bool,
-    pub dot_all: bool,
-    pub unicode: bool,
-    pub sticky: bool,
-}
-
-#[cfg(feature = "regex")]
-impl RegExpFlags {
-    pub fn from_string(flags: &str) -> Result<Self, String> {
-        let mut result = Self::default();
-        for c in flags.chars() {
-            match c {
-                'g' => {
-                    if result.global {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.global = true;
-                }
-                'i' => {
-                    if result.ignore_case {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.ignore_case = true;
-                }
-                'm' => {
-                    if result.multiline {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.multiline = true;
-                }
-                's' => {
-                    if result.dot_all {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.dot_all = true;
-                }
-                'u' => {
-                    if result.unicode {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.unicode = true;
-                }
-                'y' => {
-                    if result.sticky {
-                        return Err(format!("duplicate flag '{}'", c));
-                    }
-                    result.sticky = true;
-                }
-                _ => return Err(format!("unknown flag '{}'", c)),
-            }
-        }
-        Ok(result)
-    }
-}
-
-#[cfg(feature = "regex")]
-impl core::fmt::Display for RegExpFlags {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.global {
-            f.write_str("g")?;
-        }
-        if self.ignore_case {
-            f.write_str("i")?;
-        }
-        if self.multiline {
-            f.write_str("m")?;
-        }
-        if self.dot_all {
-            f.write_str("s")?;
-        }
-        if self.unicode {
-            f.write_str("u")?;
-        }
-        if self.sticky {
-            f.write_str("y")?;
-        }
-        Ok(())
-    }
-}
-
-/// Tish RegExp object
-#[cfg(feature = "regex")]
-#[derive(Debug, Clone)]
-pub struct TishRegExp {
-    pub source: String,
-    pub flags: RegExpFlags,
-    pub regex: Arc<Regex>,
-    pub last_index: usize,
-}
-
-#[cfg(feature = "regex")]
-impl TishRegExp {
-    pub fn new(pattern: &str, flags_str: &str) -> Result<Self, String> {
-        let flags = RegExpFlags::from_string(flags_str)?;
-        let mut regex_pattern = pattern.to_string();
-
-        if flags.ignore_case || flags.multiline || flags.dot_all {
-            let mut flag_prefix = String::from("(?");
-            if flags.ignore_case {
-                flag_prefix.push('i');
-            }
-            if flags.multiline {
-                flag_prefix.push('m');
-            }
-            if flags.dot_all {
-                flag_prefix.push('s');
-            }
-            flag_prefix.push(')');
-            regex_pattern = format!("{}{}", flag_prefix, regex_pattern);
-        }
-
-        let regex =
-            Regex::new(&regex_pattern).map_err(|e| format!("Invalid regular expression: {}", e))?;
-
-        Ok(Self {
-            source: pattern.to_string(),
-            flags,
-            regex: Arc::new(regex),
-            last_index: 0,
-        })
-    }
-
-    pub fn flags_string(&self) -> String {
-        self.flags.to_string()
-    }
-
-    pub fn test(&mut self, input: &str) -> bool {
-        if self.flags.global || self.flags.sticky {
-            let start = self.last_index;
-            if start > input.chars().count() {
-                self.last_index = 0;
-                return false;
-            }
-
-            let byte_start: usize = input.chars().take(start).map(|c| c.len_utf8()).sum();
-            let search_str = &input[byte_start..];
-
-            match self.regex.find(search_str) {
-                Ok(Some(m)) => {
-                    if self.flags.sticky && m.start() != 0 {
-                        self.last_index = 0;
-                        return false;
-                    }
-                    let match_end_chars = input[byte_start..byte_start + m.end()].chars().count();
-                    self.last_index = start + match_end_chars;
-                    true
-                }
-                _ => {
-                    self.last_index = 0;
-                    false
-                }
-            }
-        } else {
-            self.regex.is_match(input).unwrap_or(false)
-        }
     }
 }
 

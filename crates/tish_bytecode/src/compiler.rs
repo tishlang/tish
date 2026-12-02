@@ -152,6 +152,32 @@ struct Compiler<'a> {
     /// `global_name = Some(N)`, which lets the numeric JIT register it as a directly-callable callee.
     /// Threaded unchanged into every nested compiler (shared `Arc`).
     stable_globals: Arc<std::collections::HashSet<Arc<str>>>,
+    /// Lexical `const`-ness of the bindings in scope (innermost last; `true` = const), pushed and
+    /// popped with the block scopes and seeded into nested function compilers, so an assignment
+    /// to a `const` compiles to a `TypeError` throw (#780).
+    const_scopes: Vec<HashMap<Arc<str>, bool>>,
+}
+
+/// Names bound by a destructuring pattern.
+fn pattern_bound_names(p: &DestructPattern, out: &mut Vec<Arc<str>>) {
+    fn el(e: &DestructElement, out: &mut Vec<Arc<str>>) {
+        match e {
+            DestructElement::Ident(n, _) | DestructElement::Rest(n, _) => out.push(Arc::clone(n)),
+            DestructElement::Pattern(sub) => pattern_bound_names(sub, out),
+        }
+    }
+    match p {
+        DestructPattern::Array(items) => {
+            for e in items.iter().flatten() {
+                el(e, out);
+            }
+        }
+        DestructPattern::Object(props) => {
+            for pr in props {
+                el(&pr.value, out);
+            }
+        }
+    }
 }
 
 /// Does `e` reference only the given params (no free/global vars, no nested
@@ -950,12 +976,76 @@ impl<'a> Compiler<'a> {
             self_fn_name: None,
             math_is_global: false,
             stable_globals: Arc::new(std::collections::HashSet::new()),
+            const_scopes: vec![HashMap::new()],
         }
+    }
+
+    /// Record a binding's const-ness in the innermost scope.
+    fn declare_binding(&mut self, name: &Arc<str>, is_const: bool) {
+        if let Some(top) = self.const_scopes.last_mut() {
+            top.insert(Arc::clone(name), is_const);
+        }
+    }
+
+    /// Whether `name` resolves (innermost first) to a `const` binding.
+    fn is_const_binding(&self, name: &str) -> bool {
+        for frame in self.const_scopes.iter().rev() {
+            if let Some(c) = frame.get(name) {
+                return *c;
+            }
+        }
+        false
+    }
+
+    /// Seed a nested function compiler: the bindings visible here, then its parameters.
+    fn seed_inner_consts(&self, inner: &mut Compiler<'_>, params: &[FunParam]) {
+        let mut visible: HashMap<Arc<str>, bool> = HashMap::new();
+        for frame in &self.const_scopes {
+            for (k, v) in frame {
+                visible.insert(Arc::clone(k), *v);
+            }
+        }
+        let mut own: HashMap<Arc<str>, bool> = HashMap::new();
+        for p in params {
+            for n in p.bound_names() {
+                own.insert(n, false);
+            }
+        }
+        inner.const_scopes = vec![visible, own];
+    }
+
+    /// A write to `name` where `name` is a `const`: evaluate the right-hand side (its effects happen,
+    /// as in JS), then throw `TypeError: Assignment to constant variable.` Leaves a value on the
+    /// stack so the surrounding expression code stays balanced (it is never reached). Returns
+    /// whether it emitted.
+    fn emit_const_assign_error(&mut self, name: &Arc<str>, value: Option<&Expr>) -> Result<bool, CompileError> {
+        if !self.is_const_binding(name) {
+            return Ok(false);
+        }
+        if let Some(v) = value {
+            self.compile_expr(v)?;
+            self.emit(Opcode::Pop);
+        }
+        let span = Span { start: (0, 0), end: (0, 0) };
+        self.compile_expr(&Expr::New {
+            callee: Box::new(Expr::Ident { name: Arc::from("TypeError"), span }),
+            args: vec![CallArg::Expr(Expr::Literal {
+                value: Literal::String(Arc::from("Assignment to constant variable.")),
+                span,
+            })],
+            span,
+        })?;
+        self.emit(Opcode::Throw);
+        let idx = self.constant_idx(Constant::Null);
+        self.emit(Opcode::LoadConst);
+        self.chunk.write_u16(idx);
+        Ok(true)
     }
 
     /// Begin a lexical block: push a name-scope frame and (in general slot mode) a slot-scope frame,
     /// so block-local `let`s shadow correctly and are reclaimed at block end. Pair with [`exit_block_scope`].
     fn enter_block_scope(&mut self) {
+        self.const_scopes.push(HashMap::default());
         self.scope.push(HashMap::default());
         if self.general_slots {
             self.slot_scopes.push(HashMap::default());
@@ -963,6 +1053,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn exit_block_scope(&mut self) {
+        self.const_scopes.pop();
         let _popped = self.scope.pop();
         if self.general_slots {
             self.slot_scopes.pop();
@@ -1131,9 +1222,10 @@ impl<'a> Compiler<'a> {
             Statement::VarDecl {
                 name,
                 init,
-                mutable: _,
+                mutable,
                 ..
             } => {
+                self.declare_binding(name, !*mutable);
                 if let Some(expr) = init {
                     self.compile_expr(expr)?;
                 } else {
@@ -1600,9 +1692,10 @@ impl<'a> Compiler<'a> {
             Statement::VarDecl {
                 name,
                 init,
-                mutable: _,
+                mutable,
                 ..
             } => {
+                self.declare_binding(name, !*mutable);
                 if let Some(expr) = init {
                     self.compile_expr(expr)?;
                 } else {
@@ -1623,9 +1716,14 @@ impl<'a> Compiler<'a> {
                         .insert(Arc::clone(name), false);
                 }
             }
-            Statement::VarDeclDestructure { pattern, init, .. } => {
+            Statement::VarDeclDestructure { pattern, init, mutable, .. } => {
                 self.compile_expr(init)?;
                 self.compile_destructure(pattern, false, false)?;
+                let mut names = Vec::new();
+                pattern_bound_names(pattern, &mut names);
+                for n in &names {
+                    self.declare_binding(n, !*mutable);
+                }
             }
             Statement::ExprStmt { expr, .. } => {
                 // String-builder fast path: statement-position `acc += rhs` on a frame-slot local
@@ -1811,6 +1909,7 @@ impl<'a> Compiler<'a> {
                 // index-based loop below can iterate it; arrays/strings pass through untouched.
                 self.emit(Opcode::IterNormalize);
                 self.enter_block_scope();
+                self.declare_binding(name, false);
                 let arr_name = Arc::from("__forof_arr__");
                 let i_name = Arc::from("__forof_i__");
                 let len_name = Arc::from("__forof_len__");
@@ -2013,6 +2112,7 @@ impl<'a> Compiler<'a> {
                 async_: _,
                 ..
             } => {
+                self.declare_binding(name, false);
                 let formal_len = params.len();
                 let (mut param_names, slots) = Self::plan_function_params(params)?;
                 let simple_slots = simple_fn_slots(params, rest_param.is_some(), |pset| {
@@ -2049,6 +2149,7 @@ impl<'a> Compiler<'a> {
                     inner.global_name = Some(Arc::clone(name));
                 }
                 let mut inner_comp = Compiler::new(&mut inner, false);
+                self.seed_inner_consts(&mut inner_comp, params);
                 inner_comp.stable_globals = Arc::clone(&self.stable_globals);
                 // #203: `Math` unshadowed is a whole-program property; thread it so `Math.<fn>` in this
                 // function body lowers to the MathUnary intrinsic (else the numeric JIT bails).
@@ -2294,6 +2395,7 @@ impl<'a> Compiler<'a> {
                         self.emit(Opcode::EnterBlock);
                         self.block_depth += 1;
                         self.enter_block_scope();
+                        self.declare_binding(param, false);
                         let param_idx = self.name_idx(param);
                         self.emit_u16(Opcode::DeclareVar, param_idx);
                         self.scope
@@ -2839,6 +2941,9 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Assign { name, value, .. } => {
+                if self.emit_const_assign_error(name, Some(value))? {
+                    return Ok(());
+                }
                 self.compile_expr(value)?;
                 self.emit_var_store(name);
                 self.emit_var_load(name); // assign yields value
@@ -2867,6 +2972,7 @@ impl<'a> Compiler<'a> {
                     inner.num_slots = param_names.len() as u16;
                 }
                 let mut inner_comp = Compiler::new(&mut inner, false);
+                self.seed_inner_consts(&mut inner_comp, params);
                 inner_comp.stable_globals = Arc::clone(&self.stable_globals); // #187
                 inner_comp.math_is_global = self.math_is_global; // #203 (see other call site)
                 if let Some(map) = simple_slots {
@@ -2922,6 +3028,9 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::PostfixInc { name, .. } => {
+                if self.emit_const_assign_error(name, None)? {
+                    return Ok(());
+                }
                 let one = self.constant_idx(Constant::Number(1.0));
                 self.emit_var_load(name);
                 self.emit(Opcode::Dup);
@@ -2931,6 +3040,9 @@ impl<'a> Compiler<'a> {
                 self.emit_var_store(name);
             }
             Expr::PostfixDec { name, .. } => {
+                if self.emit_const_assign_error(name, None)? {
+                    return Ok(());
+                }
                 let one = self.constant_idx(Constant::Number(1.0));
                 self.emit_var_load(name);
                 self.emit(Opcode::Dup);
@@ -2940,6 +3052,9 @@ impl<'a> Compiler<'a> {
                 self.emit_var_store(name);
             }
             Expr::PrefixInc { name, .. } => {
+                if self.emit_const_assign_error(name, None)? {
+                    return Ok(());
+                }
                 let one = self.constant_idx(Constant::Number(1.0));
                 self.emit_var_load(name);
                 self.emit(Opcode::LoadConst);
@@ -2949,6 +3064,9 @@ impl<'a> Compiler<'a> {
                 self.emit_var_store(name);
             }
             Expr::PrefixDec { name, .. } => {
+                if self.emit_const_assign_error(name, None)? {
+                    return Ok(());
+                }
                 let one = self.constant_idx(Constant::Number(1.0));
                 self.emit_var_load(name);
                 self.emit(Opcode::LoadConst);
@@ -2960,6 +3078,9 @@ impl<'a> Compiler<'a> {
             Expr::CompoundAssign {
                 name, op, value, ..
             } => {
+                if self.emit_const_assign_error(name, Some(value))? {
+                    return Ok(());
+                }
                 self.emit_var_load(name);
                 self.compile_expr(value)?;
                 self.emit_u8(Opcode::BinOp, compound_op_to_u8(*op));
@@ -3054,6 +3175,35 @@ impl<'a> Compiler<'a> {
             Expr::LogicalAssign {
                 name, op, value, ..
             } => {
+                // `c ||= v` on a const throws only when it would assign; JS throws on the write,
+                // so the short-circuit paths stay silent. Simplest faithful lowering: evaluate the
+                // condition as usual and throw in the assigning branch.
+                if self.is_const_binding(name) {
+                    let lowered = Expr::Conditional {
+                        cond: Box::new(match op {
+                            LogicalAssignOp::OrOr => Expr::Ident { name: Arc::clone(name), span: Span { start: (0, 0), end: (0, 0) } },
+                            LogicalAssignOp::AndAnd => Expr::Unary {
+                                op: tishlang_ast::UnaryOp::Not,
+                                operand: Box::new(Expr::Ident { name: Arc::clone(name), span: Span { start: (0, 0), end: (0, 0) } }),
+                                span: Span { start: (0, 0), end: (0, 0) },
+                            },
+                            LogicalAssignOp::Nullish => Expr::Binary {
+                                left: Box::new(Expr::Ident { name: Arc::clone(name), span: Span { start: (0, 0), end: (0, 0) } }),
+                                op: BinOp::StrictNe,
+                                right: Box::new(Expr::Literal { value: Literal::Null, span: Span { start: (0, 0), end: (0, 0) } }),
+                                span: Span { start: (0, 0), end: (0, 0) },
+                            },
+                        }),
+                        then_branch: Box::new(Expr::Ident { name: Arc::clone(name), span: Span { start: (0, 0), end: (0, 0) } }),
+                        else_branch: Box::new(Expr::Assign {
+                            name: Arc::clone(name),
+                            value: value.clone(),
+                            span: Span { start: (0, 0), end: (0, 0) },
+                        }),
+                        span: Span { start: (0, 0), end: (0, 0) },
+                    };
+                    return self.compile_expr(&lowered);
+                }
                 match op {
                     LogicalAssignOp::OrOr => {
                         // ||= : if current is truthy, keep it; else eval rhs, assign, yield rhs
@@ -3291,6 +3441,10 @@ fn compile_internal(
     retain_last_expr: bool,
     source: Option<std::sync::Arc<str>>,
 ) -> Result<Chunk, CompileError> {
+    // #791: an async function's call settles a Promise (see `tishlang_ast::lower_async_functions`).
+    let lowered = tishlang_ast::lowered_async_copy(&program.statements)
+        .map(|statements| Program { statements });
+    let program = lowered.as_ref().unwrap_or(program);
     let mut chunk = Chunk::new();
     chunk.source = source; // tag before compiling so nested chunks inherit it (#74)
     let mut compiler = Compiler::new(&mut chunk, retain_last_expr);

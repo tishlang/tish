@@ -1,0 +1,10 @@
+start
+end
+timer 0
+finally
+then late!
+chained
+caught boom
+handler runs: 1
+timer 30
+interval done

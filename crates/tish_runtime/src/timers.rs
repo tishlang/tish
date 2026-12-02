@@ -43,6 +43,8 @@ struct TimerEntry {
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<u64, TimerEntry>> = RefCell::new(HashMap::new());
+    /// Intervals whose callback is running right now.
+    static FIRING: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
 }
 
 fn extract_num(v: Option<&Value>) -> u64 {
@@ -61,10 +63,81 @@ pub fn sleep_with_drain(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// Run all due timer callbacks (e.g. from an AppKit / GUI event pump).
+/// Run settled `.then` / `.catch` / `.finally` handlers, then all due timer callbacks (e.g. from an
+/// AppKit / GUI event pump, or after the main script). Never blocks.
 #[inline]
 pub fn drain_timers() {
+    run_ready_reactions();
     run_due_timers();
+}
+
+/// Run the `.then` handlers whose promise has settled, including ones those handlers make ready.
+fn run_ready_reactions() {
+    #[cfg(any(feature = "http", feature = "promise"))]
+    for _ in 0..64 {
+        if !matches!(crate::promise::run_reactions(false), crate::promise::ReactionStep::Ran) {
+            break;
+        }
+    }
+}
+
+/// Run the program's event loop to completion, as JS does after the main script: `.then` /
+/// `.catch` / `.finally` handlers whose promise has settled, due `setTimeout` / `setInterval`
+/// callbacks (sleeping until the next one is due), and handlers waiting on I/O or worker
+/// threads. Returns when nothing is left that can run — a promise nothing will ever settle does
+/// not keep the program alive (#789).
+///
+/// CLI entry points call this once after the main chunk. GUI hosts and servers keep pumping
+/// [`drain_timers`] from their own loops instead.
+pub fn run_event_loop() {
+    loop {
+        #[cfg(any(feature = "http", feature = "promise"))]
+        if let crate::promise::ReactionStep::Ran = crate::promise::run_reactions(false) {
+            continue;
+        }
+        if !take_due_timers_and_run() {
+            match next_due_instant() {
+                Some(due) => {
+                    // A handler waiting on I/O may settle first; poll it while the timer waits.
+                    #[cfg(any(feature = "http", feature = "promise"))]
+                    {
+                        let wait = due.saturating_duration_since(Instant::now());
+                        if let crate::promise::ReactionStep::Blocked =
+                            crate::promise::run_reactions(false)
+                        {
+                            std::thread::sleep(wait.min(Duration::from_millis(5)));
+                            continue;
+                        }
+                    }
+                    let now = Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                }
+                None => {
+                    #[cfg(any(feature = "http", feature = "promise"))]
+                    if let crate::promise::ReactionStep::Ran = crate::promise::run_reactions(true) {
+                        continue;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Run the timers that are due now; `true` if any ran.
+fn take_due_timers_and_run() -> bool {
+    let due = take_due_timers();
+    let ran = !due.is_empty();
+    for (id, callback, args, interval_ms) in due {
+        fire(id, callback, args, interval_ms);
+    }
+    ran
+}
+
+fn next_due_instant() -> Option<Instant> {
+    REGISTRY.with(|r| r.borrow().values().map(|e| e.due).min())
 }
 
 /// Run all due timer callbacks (including timers scheduled by other timers).
@@ -75,13 +148,23 @@ fn run_due_timers() {
             break;
         }
         for (id, callback, args, interval_ms) in due {
-            if let Value::Function(f) = &callback {
-                let _ = f.call(&args);
-            }
-            if interval_ms > 0 {
-                re_register_interval(id, callback, args, interval_ms);
-            }
+            fire(id, callback, args, interval_ms);
         }
+    }
+}
+
+/// Run one timer callback; an interval is re-armed unless the callback cleared it.
+fn fire(id: u64, callback: Value, args: Vec<Value>, interval_ms: u64) {
+    if interval_ms > 0 {
+        FIRING.with(|f| f.borrow_mut().insert(id));
+    }
+    if let Value::Function(f) = &callback {
+        let _ = f.call(&args);
+    }
+    // `clearInterval(id)` inside its own callback finds no registry entry (it was taken out to
+    // fire), so it clears the FIRING mark instead.
+    if interval_ms > 0 && FIRING.with(|f| f.borrow_mut().remove(&id)) {
+        re_register_interval(id, callback, args, interval_ms);
     }
 }
 
@@ -193,6 +276,7 @@ pub fn clear_timeout(args: &[Value]) -> Value {
     REGISTRY.with(|r| {
         r.borrow_mut().remove(&id);
     });
+    FIRING.with(|f| f.borrow_mut().remove(&id));
     Value::Null
 }
 

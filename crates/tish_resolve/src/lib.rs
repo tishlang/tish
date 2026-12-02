@@ -90,6 +90,39 @@ thread_local! {
     /// recursive call) use a different path and are unaffected.
     static CURRENT_FN_DEFS: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+
+    /// When active, accumulates every name that a read or write does NOT resolve to an in-scope
+    /// declaration — including the runtime globals the unresolved-name diagnostic suppresses
+    /// (`RegExp`, `fetch`, `setTimeout`, …). [`collect_free_globals`] activates it so compilers can
+    /// see which host globals a program really uses (a local that shadows a global is not counted).
+    static FREE_GLOBALS: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn note_free_global(name: &str) {
+    FREE_GLOBALS.with(|g| {
+        if let Some(set) = g.borrow_mut().as_mut() {
+            set.insert(name.to_string());
+        }
+    });
+}
+
+/// Every global name `program` reads or writes without declaring it, sorted — the names that must
+/// come from the host (builtins such as `RegExp`, `fetch`, `setTimeout`, `process`) or are simply
+/// undefined. Uses the same scope-aware walk as [`collect_unresolved_identifiers`], so a local,
+/// parameter or import that shadows a global name is not reported. Regex literals parse to
+/// `new RegExp(…)`, so they appear here as `RegExp`.
+pub fn collect_free_globals(program: &Program) -> std::collections::BTreeSet<String> {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FREE_GLOBALS.with(|g| *g.borrow_mut() = None);
+        }
+    }
+    let _g = Guard;
+    FREE_GLOBALS.with(|g| *g.borrow_mut() = Some(std::collections::BTreeSet::new()));
+    let _ = collect_unresolved_identifiers(program);
+    FREE_GLOBALS.with(|g| g.borrow_mut().take().unwrap_or_default())
 }
 
 /// One scope-aware resolution pass: the set of definition span *starts* that at least one identifier
@@ -1726,6 +1759,8 @@ pub fn is_runtime_global_ident(name: &str) -> bool {
             | "Date"
             | "Set"
             | "Map"
+            | "WeakMap"
+            | "WeakSet"
             | "Float64Array"
             | "Float32Array"
             | "Int8Array"
@@ -1777,6 +1812,7 @@ fn record_unresolved(
             }
         }
         None => {
+            note_free_global(name.as_ref());
             if !is_runtime_global_ident(name.as_ref()) {
                 out.push(UnresolvedIdentifier {
                     name: name.clone(),
@@ -1798,6 +1834,9 @@ fn record_write(
     span: tishlang_ast::Span,
     out: &mut Vec<UnresolvedIdentifier>,
 ) {
+    if scopes.resolve(name.as_ref()).is_none() {
+        note_free_global(name.as_ref());
+    }
     if scopes.resolve(name.as_ref()).is_none() && !is_runtime_global_ident(name.as_ref()) {
         out.push(UnresolvedIdentifier {
             name: name.clone(),

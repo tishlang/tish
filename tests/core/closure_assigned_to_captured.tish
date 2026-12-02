@@ -1,0 +1,20 @@
+// A closure assigned to a variable it calls through must see the assignment, not the value the
+// variable had when the closure was built (native used to snapshot `null`).
+let sum = null
+sum = (n) => n <= 0 ? 0 : n + sum(n - 1)
+console.log(sum(4))
+function outer() {
+  let fib = null
+  let calls = 0
+  fib = (n) => {
+    calls += 1
+    return n < 2 ? n : fib(n - 1) + fib(n - 2)
+  }
+  const r = fib(10)
+  return `${r} ${calls}`
+}
+console.log(outer())
+let label = "before"
+const show = () => label
+label = `after ${show()}`
+console.log(label, show())

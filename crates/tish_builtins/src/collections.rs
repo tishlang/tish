@@ -17,9 +17,9 @@
 //!   that yields `{ value, done }`), so they work both directly (`it.next()`) and in `for…of` /
 //!   spread / `Array.from` via [`tishlang_core::drain_iterator`]. The iterator snapshots the
 //!   collection when created; mutating the source mid-iteration is not reflected (a live iterator
-//!   is a follow-up). Direct `for (x of set)` (iterating the collection itself) and `forEach`
-//!   (a callback the interpreter's closures cannot cross into a core native fn) are still
-//!   follow-ups — iterate via `.values()` / `.entries()`.
+//!   is a follow-up). `forEach(cb)` calls `cb(value, key, collection)` over a snapshot.
+//! - `WeakMap` / `WeakSet` hold their entries strongly (there are no GC-observable weak references);
+//!   only object keys are accepted, as in JS.
 //! - Keys/values use **SameValueZero** equality (NaN equals NaN; `+0`/`-0` are the same; objects by
 //!   identity).
 
@@ -258,6 +258,35 @@ pub fn set_instance(initial: &[Value]) -> Value {
             b.entry(Key(v.clone())).or_insert(Value::Null);
         }
     }
+    set_from_store(store)
+}
+
+/// Call `cb` once per entry of a snapshot of `entries`, as `cb(value, key, view)`. Mutating the
+/// collection from the callback is allowed; entries added meanwhile are not visited. Stops at the
+/// first throw (the caller sees the pending throw).
+fn for_each_entry(args: &[Value], entries: Vec<(Value, Value)>, view: impl Fn() -> Value) -> Value {
+    let Some(Value::Function(cb)) = args.first() else {
+        tishlang_core::set_pending_throw(tishlang_core::type_error(
+            "forEach callback is not a function",
+        ));
+        return Value::Null;
+    };
+    if entries.is_empty() {
+        return Value::Null;
+    }
+    // The third argument is the collection. It is a second view over the same store rather than
+    // the instance itself, so an instance never holds a reference to itself (an `Rc` cycle).
+    let coll = view();
+    for (k, v) in entries {
+        cb.call(&[v, k, coll.clone()]);
+        if tishlang_core::has_pending_throw() {
+            break;
+        }
+    }
+    Value::Null
+}
+
+fn set_from_store(store: Store) -> Value {
     let mut m = ObjectMap::default();
     // Hidden slot that drives `.size` (shared across the interp value bridge — see SIZE_SLOT).
     m.insert(Arc::from(SIZE_SLOT), size_slot(&store));
@@ -313,6 +342,17 @@ pub fn set_instance(initial: &[Value]) -> Value {
         };
         m.insert(Arc::from("values"), Value::native(values.clone()));
         m.insert(Arc::from("keys"), Value::native(values));
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("forEach"),
+            Value::native(move |args: &[Value]| {
+                let entries: Vec<(Value, Value)> =
+                    s.borrow().keys().map(|k| (k.0.clone(), k.0.clone())).collect();
+                for_each_entry(args, entries, || set_from_store(s.clone()))
+            }),
+        );
     }
     {
         let s = store.clone();
@@ -374,6 +414,10 @@ pub fn map_instance(pairs: &[Value]) -> Value {
             b.insert(Key(k), v);
         }
     }
+    map_from_store(store)
+}
+
+fn map_from_store(store: Store) -> Value {
     let mut m = ObjectMap::default();
     m.insert(Arc::from(SIZE_SLOT), size_slot(&store));
 
@@ -443,6 +487,17 @@ pub fn map_instance(pairs: &[Value]) -> Value {
     {
         let s = store.clone();
         m.insert(
+            Arc::from("forEach"),
+            Value::native(move |args: &[Value]| {
+                let entries: Vec<(Value, Value)> =
+                    s.borrow().iter().map(|(k, v)| (k.0.clone(), v.clone())).collect();
+                for_each_entry(args, entries, || map_from_store(s.clone()))
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
             Arc::from("values"),
             Value::native(move |_args: &[Value]| {
                 let out: Vec<Value> = s.borrow().values().cloned().collect();
@@ -493,6 +548,162 @@ pub fn map_constructor_value() -> Value {
         Value::native(|args: &[Value]| {
             let pairs = args.first().map(iter_elements).unwrap_or_default();
             map_instance(&pairs)
+        }),
+    );
+    Value::object(m)
+}
+
+// ─────────────────────────────────────── WeakMap / WeakSet ──────────────────────────────────────
+
+/// Keys a `WeakMap` / `WeakSet` accepts: objects, arrays and functions (by identity), like JS.
+fn is_weak_key(v: &Value) -> bool {
+    !matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+    ) && !matches!(v, Value::Symbol(_))
+}
+
+fn reject_weak_key(what: &str) -> Value {
+    tishlang_core::set_pending_throw(tishlang_core::type_error(format!(
+        "Invalid value used {}",
+        what
+    )));
+    Value::Null
+}
+
+/// `new WeakMap()` — `get` / `set` / `has` / `delete` keyed by object identity. Tish has no
+/// GC-observable weak references, so entries are held strongly; the API and the TypeError on
+/// primitive keys match JS (#790).
+pub fn weak_map_instance(pairs: &[Value]) -> Value {
+    let store: Store = VmRef::new(IndexMap::default());
+    for p in pairs {
+        let kv = iter_elements(p);
+        let k = kv.first().cloned().unwrap_or(Value::Null);
+        if !is_weak_key(&k) {
+            return reject_weak_key("as weak map key");
+        }
+        store
+            .borrow_mut()
+            .insert(Key(k), kv.get(1).cloned().unwrap_or(Value::Null));
+    }
+    let mut m = ObjectMap::default();
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("set"),
+            Value::native(move |args: &[Value]| {
+                let key = args.first().cloned().unwrap_or(Value::Null);
+                if !is_weak_key(&key) {
+                    return reject_weak_key("as weak map key");
+                }
+                s.borrow_mut()
+                    .insert(Key(key), args.get(1).cloned().unwrap_or(Value::Null));
+                Value::Null
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("get"),
+            Value::native(move |args: &[Value]| {
+                let key = args.first().unwrap_or(&Value::Null);
+                s.borrow().get(&KeyRef(key)).cloned().unwrap_or(Value::Null)
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("has"),
+            Value::native(move |args: &[Value]| {
+                let key = args.first().unwrap_or(&Value::Null);
+                Value::Bool(s.borrow().contains_key(&KeyRef(key)))
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("delete"),
+            Value::native(move |args: &[Value]| {
+                let key = args.first().unwrap_or(&Value::Null);
+                Value::Bool(s.borrow_mut().shift_remove(&KeyRef(key)).is_some())
+            }),
+        );
+    }
+    Value::object(m)
+}
+
+/// `new WeakSet()` — `add` / `has` / `delete` by object identity (held strongly; see
+/// [`weak_map_instance`]).
+pub fn weak_set_instance(initial: &[Value]) -> Value {
+    let store: Store = VmRef::new(IndexMap::default());
+    for v in initial {
+        if !is_weak_key(v) {
+            return reject_weak_key("in weak set");
+        }
+        store.borrow_mut().entry(Key(v.clone())).or_insert(Value::Null);
+    }
+    let mut m = ObjectMap::default();
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("add"),
+            Value::native(move |args: &[Value]| {
+                let v = args.first().cloned().unwrap_or(Value::Null);
+                if !is_weak_key(&v) {
+                    return reject_weak_key("in weak set");
+                }
+                s.borrow_mut().entry(Key(v)).or_insert(Value::Null);
+                Value::Null
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("has"),
+            Value::native(move |args: &[Value]| {
+                let v = args.first().unwrap_or(&Value::Null);
+                Value::Bool(s.borrow().contains_key(&KeyRef(v)))
+            }),
+        );
+    }
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("delete"),
+            Value::native(move |args: &[Value]| {
+                let v = args.first().unwrap_or(&Value::Null);
+                Value::Bool(s.borrow_mut().shift_remove(&KeyRef(v)).is_some())
+            }),
+        );
+    }
+    Value::object(m)
+}
+
+/// The global `WeakMap` constructor.
+pub fn weak_map_constructor_value() -> Value {
+    let mut m = ObjectMap::default();
+    m.insert(
+        Arc::from(CONSTRUCT),
+        Value::native(|args: &[Value]| {
+            let pairs = args.first().map(iter_elements).unwrap_or_default();
+            weak_map_instance(&pairs)
+        }),
+    );
+    Value::object(m)
+}
+
+/// The global `WeakSet` constructor.
+pub fn weak_set_constructor_value() -> Value {
+    let mut m = ObjectMap::default();
+    m.insert(
+        Arc::from(CONSTRUCT),
+        Value::native(|args: &[Value]| {
+            let initial = args.first().map(iter_elements).unwrap_or_default();
+            weak_set_instance(&initial)
         }),
     );
     Value::object(m)

@@ -1,0 +1,32 @@
+// #791: calling an async function returns a Promise (resolved with its return value, rejected
+// when it throws), so .then / .catch / Promise.all work on user async functions.
+async fn one() { return 1 }
+async fn fails() { throw "nope" }
+async fn forwards() { return one() }
+const double = async (x) => x * 2
+
+const p = one()
+console.log(typeof p, typeof p.then)
+let escaped = false
+try {
+  fails().catch((e) => null)
+} catch (e) {
+  escaped = true
+}
+console.log("throw escaped the call:", escaped)
+
+one()
+  .then((v) => {
+    console.log("then", v)
+    return fails()
+  })
+  .catch((e) => {
+    console.log("caught", e)
+    return forwards()
+  })
+  .then((v) => {
+    console.log("adopted", v)
+    return double(4)
+  })
+  .then((v) => console.log("arrow", v))
+console.log("end")

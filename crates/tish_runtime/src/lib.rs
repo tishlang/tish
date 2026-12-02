@@ -4,7 +4,6 @@
 //! and other builtin functions for compiled Tish programs.
 
 use std::fmt;
-use std::sync::OnceLock;
 use tishlang_builtins::helpers::extract_num;
 #[cfg(feature = "fs")]
 use tishlang_builtins::helpers::make_error_value;
@@ -16,6 +15,7 @@ pub use tishlang_core::ObjectMap;
 // pass) instead of materializing an intermediate `AHashMap` and rebuilding from it.
 pub use tishlang_core::{ObjectData, PropMap};
 pub use tishlang_core::Value;
+pub use tishlang_core::{process_args_value, process_argv_value};
 pub use tishlang_core::TishStruct;
 pub use tishlang_core::NumArrayBacking;
 pub use tishlang_core::ArcStr;
@@ -123,6 +123,8 @@ pub use tishlang_builtins::date::date_constructor_value as tish_date_constructor
 pub use tishlang_builtins::collections::{
     collection_size, map_constructor_value as tish_map_constructor, map_get,
     map_has, map_set, map_values, set_constructor_value as tish_set_constructor,
+    weak_map_constructor_value as tish_weak_map_constructor,
+    weak_set_constructor_value as tish_weak_set_constructor,
 };
 
 // Re-export array methods from tishlang_builtins
@@ -251,6 +253,10 @@ pub fn string_replace(s: &Value, search: &Value, replacement: &Value) -> Value {
     string_replace_impl(s, search, replacement)
 }
 pub fn string_replace_all(s: &Value, search: &Value, replacement: &Value) -> Value {
+    #[cfg(feature = "regex")]
+    if matches!(search, Value::RegExp(_)) {
+        return string_replace_all_regex(s, search, replacement);
+    }
     string_replace_all_impl(s, search, replacement)
 }
 pub fn string_char_at(s: &Value, idx: &Value) -> Value {
@@ -747,51 +753,30 @@ pub fn fn_unwind(e: Box<dyn std::error::Error>) -> Value {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LogLevel {
-    Debug = 0,
-    Info = 1,
-    Log = 2,
-    Warn = 3,
-    Error = 4,
-}
-
-static LOG_LEVEL: OnceLock<LogLevel> = OnceLock::new();
-
-fn get_log_level() -> LogLevel {
-    *LOG_LEVEL.get_or_init(|| match std::env::var("TISH_LOG_LEVEL").as_deref() {
-        Ok("debug") => LogLevel::Debug,
-        Ok("info") => LogLevel::Info,
-        Ok("warn") => LogLevel::Warn,
-        Ok("error") => LogLevel::Error,
-        _ => LogLevel::Log,
-    })
-}
-
 fn format_args(args: &[Value]) -> String {
     tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors())
 }
 
 pub fn console_debug(args: &[Value]) {
-    if get_log_level() <= LogLevel::Debug {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_DEBUG) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_info(args: &[Value]) {
-    if get_log_level() <= LogLevel::Info {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_INFO) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_log(args: &[Value]) {
-    if get_log_level() <= LogLevel::Log {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_LOG) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_warn(args: &[Value]) {
-    if get_log_level() <= LogLevel::Warn {
+    if tishlang_core::console_level_enabled(tishlang_core::CONSOLE_WARN) {
         eprintln!("{}", format_args(args));
     }
 }
@@ -1465,9 +1450,15 @@ pub fn get_prop(obj: &Value, key: impl AsRef<str>) -> Value {
                 })
             }
             // Properties — mirror the interpreter + bytecode VM so all backends agree.
-            "source" => Value::String(re.borrow().source.clone().into()),
+            "toString" => {
+                let rc = re.clone();
+                Value::native(move |_args: &[Value]| Value::String(rc.borrow().to_js_string().into()))
+            }
+            "source" => Value::String(re.borrow().display_source().into()),
             "flags" => Value::String(re.borrow().flags_string().into()),
             "lastIndex" => Value::Number(re.borrow().last_index as f64),
+            "hasIndices" => Value::Bool(re.borrow().flags.has_indices),
+            "unicodeSets" => Value::Bool(re.borrow().flags.unicode_sets),
             "global" => Value::Bool(re.borrow().flags.global),
             "ignoreCase" => Value::Bool(re.borrow().flags.ignore_case),
             "multiline" => Value::Bool(re.borrow().flags.multiline),
@@ -1493,6 +1484,10 @@ pub fn get_prop(obj: &Value, key: impl AsRef<str>) -> Value {
             "catch" => {
                 let pc = p.clone();
                 Value::native(move |args: &[Value]| promise_instance_catch(&pc, args))
+            }
+            "finally" => {
+                let pc = p.clone();
+                Value::native(move |args: &[Value]| promise_instance_finally(&pc, args))
             }
             _ => Value::Null,
         },
@@ -1633,7 +1628,24 @@ pub fn set_prop(obj: &Value, key: &str, val: Value) -> Value {
             arr.borrow_mut().resize(n as usize, Value::Null);
             val
         }
+        // `re.lastIndex = n` (ToLength), the one writable RegExp property (#795).
+        #[cfg(feature = "regex")]
+        Value::RegExp(re) if key == "lastIndex" => {
+            re.borrow_mut().last_index = regexp_last_index_from(&val);
+            val
+        }
         _ => panic!("Cannot assign property on non-object"),
+    }
+}
+
+/// ToLength for a `lastIndex` write: NaN/negative → 0, fractions truncate.
+#[cfg(feature = "regex")]
+pub fn regexp_last_index_from(val: &Value) -> usize {
+    let n = extract_num(Some(val)).unwrap_or(0.0);
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else {
+        n.min(9_007_199_254_740_991.0) as usize
     }
 }
 
@@ -1948,13 +1960,14 @@ pub fn http_serve_per_worker(
 
 pub use timers::{
     clear_interval as timer_clear_interval, clear_timeout as timer_clear_timeout, drain_timers,
+    run_event_loop,
     set_interval as timer_set_interval, set_timeout as timer_set_timeout,
 };
 
 #[cfg(any(feature = "http", feature = "promise"))]
 pub use promise::{
-    await_promise, await_promise_throw, promise_instance_catch, promise_instance_then,
-    promise_object, promise_spawn as promise_spawn_value, timer_delay,
+    await_promise, await_promise_throw, promise_instance_catch, promise_instance_finally,
+    promise_instance_then, promise_object, promise_spawn as promise_spawn_value, timer_delay,
 };
 
 #[cfg(feature = "http")]
@@ -1966,22 +1979,26 @@ pub use tishlang_core::{RegExpFlags, TishRegExp};
 
 #[cfg(feature = "regex")]
 pub fn regexp_new(args: &[Value]) -> Value {
-    let pattern = match args.first() {
-        Some(Value::String(s)) => s.to_string(),
-        Some(v) => v.to_display_string(),
-        None => String::new(),
+    // `new RegExp(re)` copies source + flags; `new RegExp(re, flags)` keeps the source.
+    let (pattern, inherited_flags) = match args.first() {
+        Some(Value::RegExp(re)) => {
+            let re = re.borrow();
+            (re.source.clone(), Some(re.flags_string()))
+        }
+        Some(Value::String(s)) => (s.to_string(), None),
+        Some(Value::Null) | None => (String::new(), None),
+        Some(v) => (v.to_display_string(), None),
     };
-
     let flags = match args.get(1) {
         Some(Value::String(s)) => s.to_string(),
-        Some(Value::Null) | None => String::new(),
+        Some(Value::Null) | None => inherited_flags.unwrap_or_default(),
         Some(v) => v.to_display_string(),
     };
-
     match TishRegExp::new(&pattern, &flags) {
         Ok(re) => Value::RegExp(VmRef::new(re)),
         Err(e) => {
-            eprintln!("RegExp error: {}", e);
+            // A catchable SyntaxError, like JS — not a stderr line and a `null` regexp (#795).
+            tishlang_core::set_pending_throw(tishlang_core::syntax_error(e));
             Value::Null
         }
     }
@@ -2001,187 +2018,115 @@ pub fn regexp_test(re: &Value, input: &Value) -> Value {
 pub fn regexp_exec(re: &Value, input: &Value) -> Value {
     if let Value::RegExp(re) = re {
         let input_str = input.to_display_string();
-        regexp_exec_impl(&mut re.borrow_mut(), &input_str)
+        let m = re.borrow_mut().exec(&input_str);
+        match m {
+            Some(m) => regexp_match_value(&m, &input_str),
+            None => Value::Null,
+        }
     } else {
         Value::Null
     }
 }
 
+/// The exec/match result object: `"0".."n"` (null for a group that did not participate),
+/// `index`, `input`, `groups` (object of named groups, or null) and `length` (#795). Tish arrays
+/// cannot carry named properties, so this stays an array-like object.
 #[cfg(feature = "regex")]
-fn regexp_exec_impl(re: &mut tishlang_core::TishRegExp, input: &str) -> Value {
+pub fn regexp_match_value(m: &tishlang_core::regexp::RegExpMatch, input: &str) -> Value {
     use tishlang_core::ObjectMap;
-
-    let start = if re.flags.global || re.flags.sticky {
-        re.last_index
-    } else {
-        0
-    };
-
-    let char_count = input.chars().count();
-    if start > char_count {
-        if re.flags.global || re.flags.sticky {
-            re.last_index = 0;
-        }
-        return Value::Null;
+    let mut obj: ObjectMap = ObjectMap::default();
+    for (i, cap) in m.captures.iter().enumerate() {
+        let v = match cap {
+            Some(s) => Value::String(s.as_str().into()),
+            None => Value::Null,
+        };
+        obj.insert(Arc::from(i.to_string().as_str()), v);
     }
-
-    let byte_start: usize = input.chars().take(start).map(|c| c.len_utf8()).sum();
-    let search_str = &input[byte_start..];
-
-    match re.regex.captures(search_str) {
-        Ok(Some(caps)) => {
-            let full_match = caps.get(0).unwrap();
-
-            if re.flags.sticky && full_match.start() != 0 {
-                re.last_index = 0;
-                return Value::Null;
-            }
-
-            let match_byte_start = byte_start + full_match.start();
-            let match_char_index = input[..match_byte_start].chars().count();
-
-            let mut obj: ObjectMap = ObjectMap::default();
-            obj.insert(Arc::from("0"), Value::String(full_match.as_str().into()));
-            for i in 1..caps.len() {
-                let val = match caps.get(i) {
-                    Some(m) => Value::String(m.as_str().into()),
-                    None => Value::Null,
-                };
-                obj.insert(Arc::from(i.to_string().as_str()), val);
-            }
-            obj.insert(Arc::from("index"), Value::Number(match_char_index as f64));
-
-            if re.flags.global || re.flags.sticky {
-                let match_end_chars = input[..byte_start + full_match.end()].chars().count();
-                re.last_index = if full_match.start() == full_match.end() {
-                    match_end_chars + 1
-                } else {
-                    match_end_chars
-                };
-            }
-
-            Value::object(obj)
+    obj.insert(Arc::from("index"), Value::Number(m.index as f64));
+    obj.insert(Arc::from("input"), Value::String(input.into()));
+    let groups = if m.has_named_groups() {
+        let mut g: ObjectMap = ObjectMap::default();
+        for (name, v) in &m.named {
+            let v = match v {
+                Some(s) => Value::String(s.as_str().into()),
+                None => Value::Null,
+            };
+            g.insert(Arc::from(name.as_str()), v);
         }
-        Ok(None) | Err(_) => {
-            if re.flags.global || re.flags.sticky {
-                re.last_index = 0;
+        Value::object(g)
+    } else {
+        Value::Null
+    };
+    obj.insert(Arc::from("groups"), groups);
+    obj.insert(Arc::from("length"), Value::Number(m.captures.len() as f64));
+    Value::object(obj)
+}
+
+/// A RegExp from a non-RegExp `match`/`search`/`matchAll` argument (`new RegExp(String(arg))`),
+/// or `None` after parking the SyntaxError.
+#[cfg(feature = "regex")]
+fn regexp_from_arg(arg: &Value, flags: &str) -> Option<VmRef<TishRegExp>> {
+    match arg {
+        Value::RegExp(re) => Some(re.clone()),
+        other => {
+            let pattern = match other {
+                Value::Null => String::new(),
+                v => v.to_display_string(),
+            };
+            match TishRegExp::new(&pattern, flags) {
+                Ok(re) => Some(VmRef::new(re)),
+                Err(e) => {
+                    tishlang_core::set_pending_throw(tishlang_core::syntax_error(e));
+                    None
+                }
             }
-            Value::Null
         }
     }
 }
 
 #[cfg(feature = "regex")]
 pub fn string_split_regex(s: &Value, separator: &Value, limit: Option<usize>) -> Value {
-    let input = match s {
-        Value::String(s) => s.as_ref(),
-        _ => return Value::Array(VmRef::new(vec![s.clone()])),
-    };
-
-    let max = limit.unwrap_or(usize::MAX);
-    if max == 0 {
-        return Value::Array(VmRef::new(Vec::new()));
-    }
-
+    let input = s.to_display_string();
     match separator {
         Value::RegExp(re) => {
-            let re = re.borrow();
-            // JS semantics: split fully, then truncate to `limit` (don't keep the unsplit remainder
-            // in the last slot). `truncate(usize::MAX)` is a no-op, so the no-limit path is unchanged.
-            let mut result = Vec::new();
-            let mut last_end = 0;
-
-            for mat in re.regex.find_iter(input) {
-                match mat {
-                    Ok(m) => {
-                        result.push(Value::String(input[last_end..m.start()].into()));
-                        last_end = m.end();
-                    }
-                    Err(_) => break,
-                }
-            }
-            result.push(Value::String(input[last_end..].into()));
-            result.truncate(max);
-
-            Value::Array(VmRef::new(result))
+            let parts = re.borrow().split(&input, limit);
+            Value::Array(VmRef::new(
+                parts
+                    .into_iter()
+                    .map(|p| match p {
+                        Some(p) => Value::String(p.into()),
+                        None => Value::Null,
+                    })
+                    .collect(),
+            ))
         }
-        Value::String(sep) => {
-            let mut parts: Vec<Value> = input
-                .split(sep.as_str())
-                .map(|s| Value::String(s.into()))
-                .collect();
-            parts.truncate(max);
-            Value::Array(VmRef::new(parts))
-        }
-        _ => Value::Array(VmRef::new(vec![Value::String(input.into())])),
+        _ => string_split_limit_impl(s, separator, limit),
     }
 }
 
 #[cfg(feature = "regex")]
 pub fn string_match_regex(s: &Value, regexp: &Value) -> Value {
-    let input = match s {
-        Value::String(s) => s.as_ref(),
-        _ => return Value::Null,
+    let input = s.to_display_string();
+    let Some(re) = regexp_from_arg(regexp, "") else {
+        return Value::Null;
     };
-
-    match regexp {
-        Value::RegExp(re) => {
-            let mut re = re.borrow_mut();
-
-            if re.flags.global {
-                let mut matches = Vec::new();
-                re.last_index = 0;
-
-                while let Ok(Some(m)) = re.regex.find_from_pos(input, re.last_index) {
-                    matches.push(Value::String(m.as_str().into()));
-                    if m.start() == m.end() {
-                        re.last_index = m.end() + 1;
-                    } else {
-                        re.last_index = m.end();
-                    }
-                    if re.last_index > input.len() {
-                        break;
-                    }
-                }
-
-                re.last_index = 0;
-
-                if matches.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Array(VmRef::new(matches))
-                }
-            } else {
-                regexp_exec_impl(&mut re, input)
-            }
-        }
-        Value::String(pattern) => match tishlang_core::TishRegExp::new(pattern, "") {
-            Ok(mut re) => regexp_exec_impl(&mut re, input),
-            Err(_) => Value::Null,
-        },
-        _ => Value::Null,
+    let r = re.borrow_mut().string_match(&input);
+    match r {
+        tishlang_core::regexp::StringMatch::None => Value::Null,
+        tishlang_core::regexp::StringMatch::One(m) => regexp_match_value(&m, &input),
+        tishlang_core::regexp::StringMatch::All(all) => Value::Array(VmRef::new(
+            all.into_iter().map(|m| Value::String(m.into())).collect(),
+        )),
     }
 }
 
-/// `String.prototype.matchAll(regexp)` — an ITERATOR over every match, each an exec-style match object
-/// (`{ "0", ...groups, index, input, groups }`). Per ECMA the regexp must be global, else a `TypeError`
-/// is parked; a non-RegExp argument is coerced to a global regex. Reuses `regexp_exec_impl` so the
-/// match objects are byte-identical to `exec`/`match`, then wraps them in the shared iterator.
+/// `String.prototype.matchAll(regexp)` — an ITERATOR over every match object. Per ECMA the regexp
+/// must be global, else a `TypeError` is parked; a non-RegExp argument becomes a global regexp.
 #[cfg(feature = "regex")]
 pub fn string_match_all_regex(s: &Value, regexp: &Value) -> Value {
-    let input = match s {
-        Value::String(s) => s.as_ref(),
-        _ => return Value::Null,
-    };
-    let re_cell = match regexp {
-        Value::RegExp(re) => re.clone(),
-        other => {
-            let pattern = other.to_display_string();
-            match tishlang_core::TishRegExp::new(&pattern, "g") {
-                Ok(re) => tishlang_core::VmRef::new(re),
-                Err(_) => return Value::Null,
-            }
-        }
+    let input = s.to_display_string();
+    let Some(re_cell) = regexp_from_arg(regexp, "g") else {
+        return Value::Null;
     };
     if !re_cell.borrow().flags.global {
         tishlang_core::set_pending_throw(tishlang_core::type_error(
@@ -2189,115 +2134,73 @@ pub fn string_match_all_regex(s: &Value, regexp: &Value) -> Value {
         ));
         return Value::Null;
     }
-    let mut results: Vec<Value> = Vec::new();
-    {
-        let mut re = re_cell.borrow_mut();
-        re.last_index = 0;
-        loop {
-            let m = regexp_exec_impl(&mut re, input);
-            if matches!(m, Value::Null) {
-                break;
-            }
-            results.push(m);
-        }
-        re.last_index = 0;
-    }
+    // Spec: iterate a clone so the caller's regexp `lastIndex` is untouched.
+    let mut re = re_cell.borrow().clone();
+    let idx = tishlang_core::regexp::CharIndex::new(&input);
+    let results: Vec<Value> = re
+        .matches_from_last_index(&input, &idx)
+        .iter()
+        .map(|m| regexp_match_value(m, &input))
+        .collect();
     tishlang_builtins::iterator::array_iterator(results)
 }
 
+/// `replace` / `replaceAll` with a RegExp search value: a callback replacer gets
+/// `(match, ...captures, index, input[, groups])`; a string replacer expands `$` patterns.
 #[cfg(feature = "regex")]
 fn string_replace_regex_or_callback(s: &Value, search: &Value, replacement: &Value) -> Value {
-    let input = match s {
-        Value::String(s) => s.as_ref(),
-        _ => return s.clone(),
-    };
-
+    let input = s.to_display_string();
     let Value::RegExp(re) = search else {
         return s.clone();
     };
-    let re_guard = re.borrow();
-
-    if let Value::Function(cb) = replacement {
-        let limit = if re_guard.flags.global { usize::MAX } else { 1 };
-        let mut result = String::new();
-        let mut last_end: usize = 0;
-        for (count, cap_result) in re_guard.regex.captures_iter(input).enumerate() {
-            if count >= limit {
-                break;
-            }
-            let Ok(caps) = cap_result else {
-                break;
-            };
-            let full = caps.get(0).unwrap();
-            let match_str = full.as_str();
-            let byte_start = full.start();
-            let char_index = input[..byte_start].chars().count();
-
-            let mut args = vec![Value::String(match_str.into())];
-            for i in 1..caps.len() {
-                let val = match caps.get(i) {
-                    Some(m) => Value::String(m.as_str().into()),
+    let mut re = re.borrow_mut();
+    let out = if let Value::Function(cb) = replacement {
+        re.replace_with(&input, |m, subject| {
+            let mut args: Vec<Value> = m
+                .captures
+                .iter()
+                .map(|c| match c {
+                    Some(c) => Value::String(c.as_str().into()),
                     None => Value::Null,
-                };
-                args.push(val);
+                })
+                .collect();
+            args.push(Value::Number(m.index as f64));
+            args.push(Value::String(subject.into()));
+            if m.has_named_groups() {
+                if let Value::Object(o) = regexp_match_value(m, subject) {
+                    if let Some(g) = o.borrow().strings.get("groups") {
+                        args.push(g.clone());
+                    }
+                }
             }
-            args.push(Value::Number(char_index as f64));
-            args.push(Value::String(input.into()));
-
-            let repl_val = cb.call(&args);
-            let repl_str = repl_val.to_display_string();
-            result.push_str(&input[last_end..byte_start]);
-            result.push_str(&repl_str);
-            last_end = full.end();
-        }
-
-        result.push_str(&input[last_end..]);
-        Value::String(result.into())
+            cb.call(&args).to_display_string()
+        })
     } else {
-        let replacement_str = replacement.to_display_string();
-        if re_guard.flags.global {
-            match re_guard.regex.replace_all(input, replacement_str.as_str()) {
-                std::borrow::Cow::Borrowed(x) => Value::String(x.into()),
-                std::borrow::Cow::Owned(x) => Value::String(x.into()),
-            }
-        } else {
-            match re_guard.regex.replace(input, replacement_str.as_str()) {
-                std::borrow::Cow::Borrowed(x) => Value::String(x.into()),
-                std::borrow::Cow::Owned(x) => Value::String(x.into()),
-            }
+        re.replace_pattern(&input, &replacement.to_display_string())
+    };
+    Value::String(out.into())
+}
+
+/// `replaceAll(regexp, …)`: the regexp must be global (`TypeError` otherwise, per spec).
+#[cfg(feature = "regex")]
+fn string_replace_all_regex(s: &Value, search: &Value, replacement: &Value) -> Value {
+    if let Value::RegExp(re) = search {
+        if !re.borrow().flags.global {
+            tishlang_core::set_pending_throw(tishlang_core::type_error(
+                "replaceAll must be called with a global RegExp",
+            ));
+            return s.clone();
         }
     }
+    string_replace_regex_or_callback(s, search, replacement)
 }
 
 #[cfg(feature = "regex")]
 pub fn string_search_regex(s: &Value, regexp: &Value) -> Value {
-    let input = match s {
-        Value::String(s) => s.as_ref(),
-        _ => return Value::Number(-1.0),
-    };
-
-    match regexp {
-        Value::RegExp(re) => {
-            let re = re.borrow();
-            match re.regex.find(input) {
-                Ok(Some(m)) => {
-                    let char_index = input[..m.start()].chars().count();
-                    Value::Number(char_index as f64)
-                }
-                _ => Value::Number(-1.0),
-            }
-        }
-        Value::String(pattern) => match tishlang_core::TishRegExp::new(pattern, "") {
-            Ok(re) => match re.regex.find(input) {
-                Ok(Some(m)) => {
-                    let char_index = input[..m.start()].chars().count();
-                    Value::Number(char_index as f64)
-                }
-                _ => Value::Number(-1.0),
-            },
-            Err(_) => Value::Number(-1.0),
-        },
-        _ => Value::Number(-1.0),
+    let input = s.to_display_string();
+    match regexp_from_arg(regexp, "") {
+        Some(re) => Value::Number(re.borrow_mut().search(&input) as f64),
+        None => Value::Number(-1.0),
     }
 }
 

@@ -515,7 +515,10 @@ pub fn compile_project_full_emit(
             },
         )?;
     let mut all_features: Vec<String> = features.to_vec();
-    for f in resolve::extract_native_import_features(&merged.program) {
+    for f in resolve::extract_native_import_features(&merged.program)
+        .into_iter()
+        .chain(resolve::extract_implied_features(&merged.program))
+    {
         if !all_features.contains(&f) {
             all_features.push(f);
         }
@@ -523,6 +526,14 @@ pub fn compile_project_full_emit(
     if let Some(cap) = feature_cap {
         all_features.retain(|f| cap.contains(f));
     }
+    // A host global used without its capability would otherwise surface as rustc `E0425` in the
+    // generated crate (#777); report it in Tish terms before codegen.
+    resolve::check_feature_gated_globals(&merged.program, &all_features).map_err(|message| {
+        CompileError {
+            message,
+            span: None,
+        }
+    })?;
     let rust = compile_with_native_modules_emit_exports(
         &merged.program,
         project_root,
@@ -598,6 +609,13 @@ fn run_type_check(program: &Program) -> Result<(), CompileError> {
             ));
         }
     }
+    gradual_type_check(program)
+}
+
+/// The opt-in gradual type checker (`tish build --check warn|error`, or `TISH_CHECK`): prints
+/// provable annotation violations, and fails under `error`. A front-end pass, so every build target
+/// runs it (#793); the Rust native backend runs it from its codegen, the others from the CLI.
+pub fn gradual_type_check(program: &Program) -> Result<(), CompileError> {
     let mode = std::env::var("TISH_CHECK").unwrap_or_default();
     if mode.is_empty() || mode == "0" {
         return Ok(());
@@ -726,6 +744,17 @@ pub fn compile_with_native_modules_emit_exports(
             || m.crate_name == "tish_ios"
             || m.crate_name == "tishlang_ios"
     });
+    // #791: an async function's call settles a Promise, when the build links one.
+    let lowered = if g.links_send_values() {
+        tishlang_ast::lowered_async_copy(&program.statements).map(|statements| Program { statements })
+    } else {
+        None
+    };
+    let program = lowered.unwrap_or(program);
+    // #780: a write to a `const` throws a TypeError (a Rust `let` would not compile).
+    let program = tishlang_ast::lowered_const_copy(&program.statements)
+        .map(|statements| Program { statements })
+        .unwrap_or(program);
     g.emit_program(&program)?;
     g.emit_gba_key_table();
     Ok(g.output)
@@ -2285,12 +2314,13 @@ impl Codegen {
                     "wait" => Some("Value::native(|args: &[Value]| tishlang_runtime::process_wait(args))"),
                     "kill" => Some("Value::native(|args: &[Value]| tishlang_runtime::process_kill(args))"),
                     "pid" => Some("Value::native(|args: &[Value]| tishlang_runtime::process_pid(args))"),
-                    "argv" => Some("Value::Array(VmRef::new(std::env::args().map(|s| Value::String(s.into())).collect()))"),
+                    "argv" => Some("tishlang_runtime::process_argv_value()"),
+                    "args" => Some("tishlang_runtime::process_args_value()"),
                     "env" => Some("Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect())"),
                     // Node-style platform string so `process.platform` reads identically on the JS
                     // target (Node's real global) and native (this): macos->darwin, windows->win32.
                     "platform" => Some("Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())"),
-                    "process" => Some("{ let mut m = ObjectMap::default(); m.insert(Arc::from(\"exit\"), Value::native(|args: &[Value]| tish_process_exit(args))); m.insert(Arc::from(\"cwd\"), Value::native(|args: &[Value]| tish_process_cwd(args))); m.insert(Arc::from(\"exec\"), Value::native(|args: &[Value]| tish_process_exec(args))); m.insert(Arc::from(\"execFile\"), Value::native(|args: &[Value]| tish_process_exec_file(args))); m.insert(Arc::from(\"execCapture\"), Value::native(|args: &[Value]| tish_process_exec_capture(args))); m.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args))); m.insert(Arc::from(\"argv\"), Value::Array(VmRef::new(std::env::args().map(|s| Value::String(s.into())).collect()))); m.insert(Arc::from(\"env\"), Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect::<ObjectMap>())); m.insert(Arc::from(\"platform\"), Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())); Value::object(m) }"),
+                    "process" => Some("{ let mut m = ObjectMap::default(); m.insert(Arc::from(\"exit\"), Value::native(|args: &[Value]| tish_process_exit(args))); m.insert(Arc::from(\"cwd\"), Value::native(|args: &[Value]| tish_process_cwd(args))); m.insert(Arc::from(\"exec\"), Value::native(|args: &[Value]| tish_process_exec(args))); m.insert(Arc::from(\"execFile\"), Value::native(|args: &[Value]| tish_process_exec_file(args))); m.insert(Arc::from(\"execCapture\"), Value::native(|args: &[Value]| tish_process_exec_capture(args))); m.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args))); m.insert(Arc::from(\"argv\"), tishlang_runtime::process_argv_value()); m.insert(Arc::from(\"args\"), tishlang_runtime::process_args_value()); m.insert(Arc::from(\"env\"), Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect::<ObjectMap>())); m.insert(Arc::from(\"platform\"), Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())); Value::object(m) }"),
                     _ => None,
                 },
             "tish:ws" if self.has_feature("ws") => match export_name {
@@ -3069,7 +3099,7 @@ impl Codegen {
         if self.is_lib_surface() {
             self.write("pub ");
         }
-        self.write("use tishlang_runtime::{console_debug as tish_console_debug, console_info as tish_console_info, console_log as tish_console_log, console_warn as tish_console_warn, console_error as tish_console_error, boolean as tish_boolean, decode_uri as tish_decode_uri, encode_uri as tish_encode_uri, encode_uri_component as tish_encode_uri_component, decode_uri_component as tish_decode_uri_component, string_escape_html_impl as tish_escape_html, in_operator as tish_in_operator, is_finite as tish_is_finite, is_nan as tish_is_nan, json_parse as tish_json_parse, json_stringify as tish_json_stringify, math_abs as tish_math_abs, math_ceil as tish_math_ceil, math_floor as tish_math_floor, math_max as tish_math_max, math_min as tish_math_min, math_round as tish_math_round, math_sqrt as tish_math_sqrt, parse_float as tish_parse_float, parse_int as tish_parse_int, math_random as tish_math_random, math_pow as tish_math_pow, math_sin as tish_math_sin, math_cos as tish_math_cos, math_tan as tish_math_tan, math_log as tish_math_log, math_exp as tish_math_exp, math_sign as tish_math_sign, math_trunc as tish_math_trunc, math_imul as tish_math_imul, math_sinh as tish_math_sinh, math_cosh as tish_math_cosh, math_tanh as tish_math_tanh, math_asinh as tish_math_asinh, math_acosh as tish_math_acosh, math_atanh as tish_math_atanh, math_cbrt as tish_math_cbrt, math_log2 as tish_math_log2, math_log10 as tish_math_log10, math_expm1 as tish_math_expm1, math_log1p as tish_math_log1p, math_clz32 as tish_math_clz32, math_fround as tish_math_fround, math_hypot as tish_math_hypot, math_atan2 as tish_math_atan2, math_asin as tish_math_asin, math_acos as tish_math_acos, math_atan as tish_math_atan, array_is_array as tish_array_is_array, array_of as tish_array_of, array_from as tish_array_from, object_is as tish_object_is, object_has_own as tish_object_has_own, structured_clone as tish_structured_clone, array_construct as tish_array_construct, string_from_char_code as tish_string_from_char_code, string_convert as tish_string_convert, number_convert as tish_number_convert, number_is_integer as tish_number_is_integer, number_is_safe_integer as tish_number_is_safe_integer, number_is_nan as tish_number_is_nan, number_is_finite as tish_number_is_finite, object_assign as tish_object_assign, object_freeze as tish_object_freeze, object_is_frozen as tish_object_is_frozen, object_keys as tish_object_keys, object_values as tish_object_values, object_entries as tish_object_entries, object_from_entries as tish_object_from_entries, symbol_object as tish_symbol_object, tish_construct, tish_error_constructor, tish_date_constructor, tish_set_constructor, tish_map_constructor, map_get as tish_map_get, map_has as tish_map_has, map_set as tish_map_set, map_values as tish_map_values, tish_float64_array_constructor, tish_float32_array_constructor, tish_int8_array_constructor, tish_uint8_array_constructor, tish_uint8_clamped_array_constructor, tish_int16_array_constructor, tish_uint16_array_constructor, tish_int32_array_constructor, tish_uint32_array_constructor, tish_audio_context_constructor, ObjectMap, ObjectData, PropMap, TishError, Value, VmRef};\n");
+        self.write("use tishlang_runtime::{console_debug as tish_console_debug, console_info as tish_console_info, console_log as tish_console_log, console_warn as tish_console_warn, console_error as tish_console_error, boolean as tish_boolean, decode_uri as tish_decode_uri, encode_uri as tish_encode_uri, encode_uri_component as tish_encode_uri_component, decode_uri_component as tish_decode_uri_component, string_escape_html_impl as tish_escape_html, in_operator as tish_in_operator, is_finite as tish_is_finite, is_nan as tish_is_nan, json_parse as tish_json_parse, json_stringify as tish_json_stringify, math_abs as tish_math_abs, math_ceil as tish_math_ceil, math_floor as tish_math_floor, math_max as tish_math_max, math_min as tish_math_min, math_round as tish_math_round, math_sqrt as tish_math_sqrt, parse_float as tish_parse_float, parse_int as tish_parse_int, math_random as tish_math_random, math_pow as tish_math_pow, math_sin as tish_math_sin, math_cos as tish_math_cos, math_tan as tish_math_tan, math_log as tish_math_log, math_exp as tish_math_exp, math_sign as tish_math_sign, math_trunc as tish_math_trunc, math_imul as tish_math_imul, math_sinh as tish_math_sinh, math_cosh as tish_math_cosh, math_tanh as tish_math_tanh, math_asinh as tish_math_asinh, math_acosh as tish_math_acosh, math_atanh as tish_math_atanh, math_cbrt as tish_math_cbrt, math_log2 as tish_math_log2, math_log10 as tish_math_log10, math_expm1 as tish_math_expm1, math_log1p as tish_math_log1p, math_clz32 as tish_math_clz32, math_fround as tish_math_fround, math_hypot as tish_math_hypot, math_atan2 as tish_math_atan2, math_asin as tish_math_asin, math_acos as tish_math_acos, math_atan as tish_math_atan, array_is_array as tish_array_is_array, array_of as tish_array_of, array_from as tish_array_from, object_is as tish_object_is, object_has_own as tish_object_has_own, structured_clone as tish_structured_clone, array_construct as tish_array_construct, string_from_char_code as tish_string_from_char_code, string_convert as tish_string_convert, number_convert as tish_number_convert, number_is_integer as tish_number_is_integer, number_is_safe_integer as tish_number_is_safe_integer, number_is_nan as tish_number_is_nan, number_is_finite as tish_number_is_finite, object_assign as tish_object_assign, object_freeze as tish_object_freeze, object_is_frozen as tish_object_is_frozen, object_keys as tish_object_keys, object_values as tish_object_values, object_entries as tish_object_entries, object_from_entries as tish_object_from_entries, symbol_object as tish_symbol_object, tish_construct, tish_error_constructor, tish_date_constructor, tish_set_constructor, tish_map_constructor, tish_weak_map_constructor, tish_weak_set_constructor, map_get as tish_map_get, map_has as tish_map_has, map_set as tish_map_set, map_values as tish_map_values, tish_float64_array_constructor, tish_float32_array_constructor, tish_int8_array_constructor, tish_uint8_array_constructor, tish_uint8_clamped_array_constructor, tish_int16_array_constructor, tish_uint16_array_constructor, tish_int32_array_constructor, tish_uint32_array_constructor, tish_audio_context_constructor, ObjectMap, ObjectData, PropMap, TishError, Value, VmRef};\n");
         if self.program_has_jsx {
             self.write("use tishlang_ui::{fragment_value, install_thread_local_host, native_create_root, native_use_state, ui_h, ui_text, HeadlessHost};\n");
         }
@@ -3727,6 +3757,8 @@ impl Codegen {
         self.writeln("let Date = tish_date_constructor();");
         self.writeln("let Set = tish_set_constructor();");
         self.writeln("let Map = tish_map_constructor();");
+        self.writeln("let WeakMap = tish_weak_map_constructor();");
+        self.writeln("let WeakSet = tish_weak_set_constructor();");
 
         self.writeln("let Symbol = tish_symbol_object();");
 
@@ -3796,8 +3828,8 @@ impl Codegen {
             self.writeln("p.insert(Arc::from(\"execFile\"), Value::native(|args: &[Value]| tish_process_exec_file(args)));");
             self.writeln("p.insert(Arc::from(\"execCapture\"), Value::native(|args: &[Value]| tish_process_exec_capture(args)));");
             self.writeln("p.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args)));");
-            self.writeln("let argv: Vec<Value> = std::env::args().map(|s| Value::String(s.into())).collect();");
-            self.writeln("p.insert(Arc::from(\"argv\"), Value::Array(VmRef::new(argv)));");
+            self.writeln("p.insert(Arc::from(\"argv\"), tishlang_runtime::process_argv_value());");
+            self.writeln("p.insert(Arc::from(\"args\"), tishlang_runtime::process_args_value());");
             self.writeln("let mut env_obj = ObjectMap::default();");
             self.writeln("for (key, value) in std::env::vars() {");
             self.indent += 1;
@@ -4008,12 +4040,10 @@ impl Codegen {
             self.async_context_stack.pop();
         }
 
-        // Run pending timers to completion before exiting — the JS event loop drains the
-        // timer queue after top-level code finishes. Without this the rust backend drops
-        // `setTimeout(cb, 0)` callbacks that never coincided with a blocking-op drain,
-        // diverging from interp/vm/cranelift/wasi (which drain at end-of-program).
-        if self.has_feature("timers") {
-            self.writeln("tishlang_runtime::drain_timers();");
+        // Run the event loop to completion before exiting, as JS does after top-level code:
+        // settled `.then` handlers and pending timers, sleeping until the next one is due (#789).
+        if self.has_feature("timers") || self.has_feature("http") {
+            self.writeln("tishlang_runtime::run_event_loop();");
         }
 
         // RustLib: hand the entry module's exported bindings to the thread-local table before
@@ -6799,12 +6829,19 @@ impl Codegen {
                                 } else {
                                     format!("let {} = {}[_fof_i{}].clone();", esc_name, esc_it, idx)
                                 };
-                                self.writeln(&format!("for _fof_i{} in 0..{}.len() {{", idx, esc_it));
+                                // Labeled, and on the loop/break stacks, so `continue`/`break` in
+                                // a nested `switch` (a labeled block) still target this loop.
+                                let label = format!("'forof_{}", idx);
+                                self.writeln(&format!("{}: for _fof_i{} in 0..{}.len() {{", label, idx, esc_it));
                                 self.indent += 1;
                                 self.writeln(&bind);
                                 self.type_context.push_scope();
                                 self.type_context.define(name.as_ref(), *elem);
+                                self.loop_stack.push((label.clone(), None));
+                                self.break_stack.push(label);
                                 self.emit_statement(body)?;
+                                self.break_stack.pop();
+                                self.loop_stack.pop();
                                 self.type_context.pop_scope();
                                 self.indent -= 1;
                                 self.writeln("}");
@@ -6826,13 +6863,19 @@ impl Codegen {
                     self.indent += 1;
                     self.writeln("Value::Array(ref _arr) => {");
                     self.indent += 1;
-                    self.writeln("for _v in _arr.borrow().iter() {");
+                    let label = format!("'forof_{}", self.loop_label_index);
+                    self.loop_label_index += 1;
+                    self.writeln(&format!("{}: {}", label, "for _v in _arr.borrow().iter() {"));
                     self.indent += 1;
                     self.writeln(&format!(
                         "let {} = _v.clone();",
                         Self::escape_ident(name.as_ref())
                     ));
+                    self.loop_stack.push((label.clone(), None));
+                    self.break_stack.push(label);
                     self.emit_statement(body)?;
+                    self.break_stack.pop();
+                    self.loop_stack.pop();
                     self.indent -= 1;
                     self.writeln("}");
                     self.indent -= 1;
@@ -6841,26 +6884,38 @@ impl Codegen {
                     // re-boxing each element to `Value::Number` for the loop body.
                     self.writeln("Value::NumberArray(ref _arr) => {");
                     self.indent += 1;
-                    self.writeln("for _v in _arr.borrow().to_values() {");
+                    let label = format!("'forof_{}", self.loop_label_index);
+                    self.loop_label_index += 1;
+                    self.writeln(&format!("{}: {}", label, "for _v in _arr.borrow().to_values() {"));
                     self.indent += 1;
                     self.writeln(&format!(
                         "let {} = _v;",
                         Self::escape_ident(name.as_ref())
                     ));
+                    self.loop_stack.push((label.clone(), None));
+                    self.break_stack.push(label);
                     self.emit_statement(body)?;
+                    self.break_stack.pop();
+                    self.loop_stack.pop();
                     self.indent -= 1;
                     self.writeln("}");
                     self.indent -= 1;
                     self.writeln("}");
                     self.writeln("Value::String(ref _s) => {");
                     self.indent += 1;
-                    self.writeln("for _ch in _s.chars() {");
+                    let label = format!("'forof_{}", self.loop_label_index);
+                    self.loop_label_index += 1;
+                    self.writeln(&format!("{}: {}", label, "for _ch in _s.chars() {"));
                     self.indent += 1;
                     self.writeln(&format!(
                         "let {} = Value::String(tishlang_runtime::ArcStr::from(_ch.to_string()));",
                         Self::escape_ident(name.as_ref())
                     ));
+                    self.loop_stack.push((label.clone(), None));
+                    self.break_stack.push(label);
                     self.emit_statement(body)?;
+                    self.break_stack.pop();
+                    self.loop_stack.pop();
                     self.indent -= 1;
                     self.writeln("}");
                     self.indent -= 1;
@@ -7184,7 +7239,8 @@ impl Codegen {
                 ..
             } => {
                 let e = self.emit_expr(expr)?;
-                self.writeln(&format!("let _sv = {};", e));
+                // Clone: the subject may be a variable the cases still use (`switch (i) … push(i)`).
+                self.writeln(&format!("let _sv = ({}).clone();", e));
                 // Wrap in a labeled block so `break` inside a case exits the SWITCH, not an
                 // enclosing loop. tish switch has no fall-through (match's first-arm semantics).
                 let sw_label = format!("'switch_{}", self.loop_label_index);
@@ -7488,6 +7544,8 @@ impl Codegen {
                             "Date",
                             "Set",
                             "Map",
+                            "WeakMap",
+                            "WeakSet",
                             "Object",
                             "process",
                             "setTimeout",
@@ -7651,6 +7709,8 @@ impl Codegen {
                     "Date",
                     "Set",
                     "Map",
+                    "WeakMap",
+                    "WeakSet",
                     "Object",
                     "Array",
                     "Number",
@@ -11919,6 +11979,35 @@ impl Codegen {
                     }
                 }
             }
+            // A closure on the right of an assignment (`f = (n) => f(n - 1)`) or under an
+            // operator still captures: without these arms `f` stayed a plain local, the closure
+            // snapshotted its old value (null), and calling through it failed natively.
+            Expr::Assign { value, .. }
+            | Expr::CompoundAssign { value, .. }
+            | Expr::LogicalAssign { value, .. } => {
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::MemberAssign { object, value, .. } => {
+                Self::collect_captured_block_vars_from_expr(object, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::IndexAssign { object, index, value, .. } => {
+                Self::collect_captured_block_vars_from_expr(object, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(index, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::Index { object, index, .. } => {
+                Self::collect_captured_block_vars_from_expr(object, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(index, block_vars, result);
+            }
+            Expr::Unary { operand, .. } | Expr::TypeOf { operand, .. } | Expr::Await { operand, .. } => {
+                Self::collect_captured_block_vars_from_expr(operand, block_vars, result);
+            }
+            Expr::TemplateLiteral { exprs, .. } => {
+                for e in exprs {
+                    Self::collect_captured_block_vars_from_expr(e, block_vars, result);
+                }
+            }
             _ => {}
         }
     }
@@ -12057,6 +12146,16 @@ impl Codegen {
         let mut assigned_in_scope = HashSet::new();
         for s in statements {
             Self::collect_assigned_idents_in_stmt(s, &mut assigned_in_scope);
+        }
+        // A closure inside a binding's own initialiser (`const id = setInterval(() =>
+        // clearInterval(id), 5)`, `const f = (n) => f(n - 1)`) reads the binding after the
+        // initialiser stored it, so a snapshot taken while building the closure is too early.
+        for s in statements {
+            if let Statement::VarDecl { name, init: Some(_), .. } = s {
+                if Self::stmt_closure_captures_ident(s, name) {
+                    assigned_in_scope.insert(name.to_string());
+                }
+            }
         }
         captured.retain(|v| assigned_in_scope.contains(v));
         // A `for (let i = 0; …; i++)` counter is declared ONCE in the header but is a
@@ -12675,6 +12774,8 @@ impl Codegen {
                     "Date",
                     "Set",
                     "Map",
+                    "WeakMap",
+                    "WeakSet",
                     "Object",
                     "process",
                     "setTimeout",
@@ -12759,6 +12860,8 @@ impl Codegen {
             "Date",
             "Set",
             "Map",
+            "WeakMap",
+            "WeakSet",
             "Object",
             "Float64Array",
             "Float32Array",
@@ -18567,9 +18670,11 @@ impl Codegen {
             if decl_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
                 continue;
             }
+            // `take(di + 1)`: the declaration's own initialiser counts — a closure in it that names
+            // the binding is created before the binding exists.
             if stmts
                 .iter()
-                .take(*di)
+                .take(*di + 1)
                 .any(|s| Self::stmt_closure_captures_ident(s, name))
             {
                 out.insert(name.clone());

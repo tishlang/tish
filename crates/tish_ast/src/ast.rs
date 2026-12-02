@@ -105,7 +105,7 @@ impl FunParam {
         out
     }
 
-    fn collect_pattern_binding_names(pattern: &DestructPattern, out: &mut Vec<Arc<str>>) {
+    pub fn collect_pattern_binding_names(pattern: &DestructPattern, out: &mut Vec<Arc<str>>) {
         match pattern {
             DestructPattern::Array(elements) => {
                 for el in elements.iter().flatten() {
