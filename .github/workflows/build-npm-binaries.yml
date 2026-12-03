@@ -263,7 +263,9 @@ jobs:
       - name: Install wasmtime
         run: |
           set -euo pipefail
-          curl -sSf https://wasmtime.dev/install.sh | bash
+          # Pinned: without --version the installer asks the GitHub API (unauthenticated) for the
+          # latest release, and a rate-limited response makes it download version "{".
+          curl -sSf https://wasmtime.dev/install.sh | bash -s -- --version v51.0.0
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
           "$HOME/.wasmtime/bin/wasmtime" --version
 
