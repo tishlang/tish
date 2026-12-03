@@ -1,0 +1,19 @@
+console.log("start")
+setTimeout(() => console.log("timer 90"), 90)
+setTimeout(() => console.log("timer 0"), 0)
+setTimeout(() => {
+  console.log("timer 30")
+  setTimeout(() => console.log("nested 15"), 15)
+}, 30)
+const cancelled = setTimeout(() => console.log("never"), 60)
+clearTimeout(cancelled)
+let ticks = 0
+const timer = { id: null }
+timer.id = setInterval(() => {
+  ticks = ticks + 1
+  if (ticks === 3) {
+    clearInterval(timer.id)
+    console.log("interval done", ticks)
+  }
+}, 150)
+console.log("end")

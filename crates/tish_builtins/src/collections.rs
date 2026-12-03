@@ -342,6 +342,25 @@ pub fn set_instance(initial: &[Value]) -> Value {
             }),
         );
     }
+    // `forEach(cb)` calls `cb(value, value)` per element, over a snapshot (#790).
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("forEach"),
+            Value::native(move |args: &[Value]| {
+                let items: Vec<Value> = s.borrow().keys().map(|k| k.0.clone()).collect();
+                if let Some(Value::Function(cb)) = args.first() {
+                    for v in items {
+                        if tishlang_core::has_pending_throw() {
+                            break;
+                        }
+                        cb.call(&[v.clone(), v]);
+                    }
+                }
+                Value::Null
+            }),
+        );
+    }
 
     Value::object(m)
 }
@@ -478,6 +497,26 @@ pub fn map_instance(pairs: &[Value]) -> Value {
                     .map(|(k, v)| Value::Array(VmRef::new(vec![k.0.clone(), v.clone()])))
                     .collect();
                 Value::Array(VmRef::new(pairs))
+            }),
+        );
+    }
+    // `forEach(cb)` calls `cb(value, key)` per entry, over a snapshot (#790).
+    {
+        let s = store.clone();
+        m.insert(
+            Arc::from("forEach"),
+            Value::native(move |args: &[Value]| {
+                let pairs: Vec<(Value, Value)> =
+                    s.borrow().iter().map(|(k, v)| (v.clone(), k.0.clone())).collect();
+                if let Some(Value::Function(cb)) = args.first() {
+                    for (v, k) in pairs {
+                        if tishlang_core::has_pending_throw() {
+                            break;
+                        }
+                        cb.call(&[v, k]);
+                    }
+                }
+                Value::Null
             }),
         );
     }

@@ -1,0 +1,14 @@
+let s = new Set([1, 2])
+s.delete(1)
+console.log(s.has(1), s.has(2))
+let o = { default: 1, for: 2, if: 3, new: 4, class: 5 }
+console.log(o.default, o.for, o.if, o.new, o.class)
+let a = [1, 2, 3]
+let i = 2
+a[i - 1]++
+console.log(a)
+let x = 1
+let y = 5
+x
+++y
+console.log(x, y)

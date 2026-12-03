@@ -699,6 +699,19 @@ impl Codegen {
                 }
             }
             Expr::Call { callee, args, .. } => {
+                // `n?.f()`: one JS optional call, so the call short-circuits with the member (#788).
+                if let Expr::Member {
+                    object,
+                    prop: MemberProp::Name { name, .. },
+                    optional: true,
+                    ..
+                } = callee.as_ref()
+                {
+                    let obj = self.emit_expr(object)?;
+                    let arg_strs: Result<Vec<_>, _> =
+                        args.iter().map(|a| self.emit_call_arg(a)).collect();
+                    return Ok(format!("({}?.{}({}) ?? null)", obj, name, arg_strs?.join(", ")));
+                }
                 let c = self.emit_expr(callee)?;
                 // An arrow-function callee (an IIFE — `(function(x){…})(n)` lowers to an arrow, as does
                 // `((x)=>…)(n)`) must be parenthesized: without it the call `(args)` binds to the arrow
@@ -732,6 +745,13 @@ impl Codegen {
                 // it, so it runs `f` after the current work and settles with its result: the caller
                 // gets a promise straight away and `f` still runs apart from it.
                 PROMISE_SPAWN_JS.to_string()
+            }
+            // `process.args` (#778): the user's arguments; Node's `process` has only `argv`.
+            Expr::Member { object, prop: MemberProp::Name { name, .. }, .. }
+                if name.as_ref() == "args"
+                    && matches!(object.as_ref(), Expr::Ident { name, .. } if name.as_ref() == "process") =>
+            {
+                "process.argv.slice(2)".to_string()
             }
             Expr::Member {
                 object,
@@ -1476,6 +1496,8 @@ fn compile_project_js_inner(
     tishlang_compile::detect_cycles(&modules).map_err(|e| CompileError { message: e })?;
     let merged =
         tishlang_compile::merge_modules(modules).map_err(|e| CompileError { message: e })?;
+    tishlang_compile::gradual_type_check(&merged.program)
+        .map_err(|e| CompileError { message: e.to_string() })?;
     let program = if optimize {
         tishlang_opt::optimize(&merged.program)
     } else {

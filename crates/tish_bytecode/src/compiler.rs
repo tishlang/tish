@@ -2665,6 +2665,32 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         self.emit_u16(Opcode::SelfCall, args.len() as u16);
+                    } else if let Expr::Member {
+                        object,
+                        prop: MemberProp::Name { name, .. },
+                        optional: true,
+                        ..
+                    } = callee.as_ref()
+                    {
+                        // `n?.f()` is `null` when `n` is, without evaluating the arguments (#788).
+                        self.compile_expr(object)?;
+                        self.emit(Opcode::Dup);
+                        let null_idx = self.constant_idx(Constant::Null);
+                        self.emit(Opcode::LoadConst);
+                        self.chunk.write_u16(null_idx);
+                        self.emit_u8(Opcode::BinOp, 8);
+                        let to_call = self.emit_jump(Opcode::JumpIfFalse);
+                        let to_end = self.emit_jump(Opcode::Jump); // the null object is the result
+                        self.patch_jump(to_call, self.chunk.code.len());
+                        let idx = self.name_idx(name);
+                        self.emit_u16(Opcode::GetMemberOptional, idx);
+                        for arg in args {
+                            if let CallArg::Expr(e) = arg {
+                                self.compile_expr(e)?;
+                            }
+                        }
+                        self.emit_u16(Opcode::Call, args.len() as u16);
+                        self.patch_jump(to_end, self.chunk.code.len());
                     } else {
                         self.compile_expr(callee)?;
                         for arg in args {

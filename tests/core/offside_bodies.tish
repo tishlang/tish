@@ -1,0 +1,26 @@
+fn sq(x)
+  let y = x * x
+  return y
+console.log(sq(3))
+fn sign(n)
+  if (n > 0)
+    return "pos"
+  else if (n < 0)
+    return "neg"
+  return "zero"
+console.log(sign(2), sign(-1), sign(0))
+let total = 0
+for (let i = 0; i < 3; i++)
+  total += i
+  total += 10
+console.log(total)
+let r = [1, 2, 3]
+  .map((x) => x * 2)
+console.log(r)
+fn braced() {
+  if (true)
+    console.log("in braces")
+  return 1
+}
+braced()
+console.log("done")

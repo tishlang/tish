@@ -20,6 +20,9 @@ struct TimerEntry {
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<u64, TimerEntry>> = RefCell::new(HashMap::new());
+    /// Intervals taken out of the registry to run their callback; a clear during the callback
+    /// removes the id here so the interval isn't put back (#789).
+    static FIRING: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
 }
 
 fn next_id() -> u64 {
@@ -97,6 +100,7 @@ pub fn setInterval(callback: Value, args: Vec<Value>, delay_ms: u64) -> u64 {
 /// Remove a timer. No-op if already fired or invalid.
 #[allow(non_snake_case)]
 pub fn clearTimer(id: u64) {
+    FIRING.with(|f| f.borrow_mut().remove(&id));
     REGISTRY.with(|r| {
         r.borrow_mut().remove(&id);
     });
@@ -113,8 +117,11 @@ pub fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
             .filter(|(_, e)| e.due <= now)
             .map(|(id, e)| (*id, e.callback.clone(), e.args.clone(), e.interval_ms))
             .collect();
-        for (id, _, _, _) in &due {
+        for (id, _, _, iv) in &due {
             reg.remove(id);
+            if *iv > 0 {
+                FIRING.with(|f| f.borrow_mut().insert(*id));
+            }
         }
         due
     })
@@ -126,6 +133,10 @@ pub fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
 /// phase just removed, so it cannot grow the registry beyond what registration allowed, and
 /// capping it would silently kill a live interval whenever the registry sits at the cap.
 pub fn re_register_interval(id: u64, callback: Value, args: Vec<Value>, interval_ms: u64) {
+    // Cleared while its callback ran (#789).
+    if !FIRING.with(|f| f.borrow_mut().remove(&id)) {
+        return;
+    }
     let due = Instant::now() + Duration::from_millis(interval_ms);
     REGISTRY.with(|r| {
         r.borrow_mut().insert(

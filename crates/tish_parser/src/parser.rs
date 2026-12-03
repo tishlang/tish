@@ -133,6 +133,13 @@ pub struct Parser<'a> {
     /// pathologically nested untrusted source (`((((…`, `[[[[…`, `{{{{…`, `-!-!…`) returns a CATCHABLE
     /// parse error instead of overflowing the native stack and aborting the whole process (#381).
     depth: usize,
+    /// Whether indentation delimits braceless bodies (#779); off with `TISH_IGNORE_INDENT=1`.
+    pub(crate) offside: bool,
+}
+
+/// An identifier or keyword token (a word that can name a property).
+fn is_word(t: &Token) -> bool {
+    t.literal.as_deref().is_some_and(|w| TokenKind::keyword_or_ident(w) == t.kind)
 }
 
 /// Maximum expression/statement nesting the parser will descend before returning a catchable error.
@@ -150,6 +157,7 @@ impl<'a> Parser<'a> {
             generic_specializations: Vec::new(),
             generic_done: HashSet::new(),
             depth: 0,
+            offside: true,
         }
     }
 
@@ -230,25 +238,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// After `.` / `?.`, allow contextual keywords as member names. In JS any `IdentifierName`
-    /// (including reserved words) is a valid property name — `arr.of`, `x.as`, `o.in`, `o.type` —
-    /// but the lexer emits dedicated keyword tokens for these, so they must be accepted explicitly
-    /// here. (`TypedArray.of` is the motivating case.) See `docs/js-emit-philosophy.md`.
+    /// After `.` / `?.`, any identifier or keyword is a property name: `arr.of`, `set.delete(x)`,
+    /// `p.catch(f)`, `Symbol.for(k)` (#781). Keyword tokens keep their spelling in `literal`.
     fn expect_ident_or_type_member_name(&mut self) -> Result<&Token, String> {
-        match self.peek_kind() {
-            Some(TokenKind::Ident) => self.expect(TokenKind::Ident),
-            Some(TokenKind::Type) => self.expect(TokenKind::Type),
-            Some(TokenKind::Of) => self.expect(TokenKind::Of),
-            Some(TokenKind::As) => self.expect(TokenKind::As),
-            Some(TokenKind::In) => self.expect(TokenKind::In),
-            // `delete` is a keyword (the operator) but also a valid property name —
-            // `Set`/`Map` expose `.delete(...)`. Issue #40.
-            Some(TokenKind::Delete) => self.expect(TokenKind::Delete),
-            other => Err(format!(
-                "Expected property name after `.` or `?.`, got {:?}",
-                other
-            )),
+        if self.peek().is_some_and(is_word) {
+            return Ok(self.advance().expect("peeked"));
         }
+        Err(format!("Expected property name after `.` or `?.`, got {:?}", self.peek_kind()))
     }
 
     /// Accept a plain identifier, or the contextual keywords `fn` / `type` used as an
@@ -371,7 +367,45 @@ impl<'a> Parser<'a> {
         Ok(stmt)
     }
 
+    /// Whether the next token starts a later line than the previous one ends on. Kept out of line so
+    /// the recursive expression parsers' stack frames stay small (#381).
+    #[inline(never)]
+    fn next_on_new_line(&self) -> bool {
+        self.pos > 0
+            && self.tokens[self.pos - 1].span.end.0 < self.peek().map_or(0, |t| t.span.start.0)
+    }
+
+    /// The off-side rule (#779): a braceless body that starts on a new line, indented deeper than
+    /// the line its header ends on, runs until the first line indented less than the body.
+    fn parse_offside_body(&mut self) -> Result<Option<Statement>, String> {
+        if !self.offside || self.pos == 0 || matches!(self.peek_kind(), Some(TokenKind::LBrace)) {
+            return Ok(None);
+        }
+        let Some(first) = self.peek() else { return Ok(None) };
+        let header_line = self.tokens[self.pos - 1].span.end.0;
+        let start = first.span.start;
+        let mut i = self.pos - 1;
+        while i > 0 && self.tokens[i - 1].span.end.0 == header_line {
+            i -= 1;
+        }
+        if start.0 <= header_line || start.1 <= self.tokens[i].span.start.1 {
+            return Ok(None);
+        }
+        let mut statements = Vec::new();
+        while let Some(t) = self.peek() {
+            let new_line = self.tokens[self.pos - 1].span.end.0 < t.span.start.0;
+            if (new_line && t.span.start.1 < start.1) || t.kind == TokenKind::RBrace {
+                break;
+            }
+            statements.push(self.parse_statement()?);
+        }
+        Ok(Some(Statement::Block { statements, span: self.span_end(start) }))
+    }
+
     fn parse_block_or_statement(&mut self) -> Result<Statement, String> {
+        if let Some(body) = self.parse_offside_body()? {
+            return Ok(body);
+        }
         if matches!(self.peek_kind(), Some(TokenKind::LBrace))
             || matches!(self.peek_kind(), Some(TokenKind::Indent))
         {
@@ -1038,6 +1072,8 @@ impl<'a> Parser<'a> {
                 }],
                 span,
             })
+        } else if let Some(body) = self.parse_offside_body()? {
+            Box::new(body)
         } else {
             Box::new(self.parse_block()?)
         };
@@ -1790,6 +1826,10 @@ impl<'a> Parser<'a> {
             Expr::Index { object, index, .. } => {
                 Self::is_simple_lvalue(object) && Self::is_simple_lvalue(index)
             }
+            // A side-effect-free subscript such as `a[i - 1]` (#787).
+            Expr::Binary { left, right, .. } => {
+                Self::is_simple_lvalue(left) && Self::is_simple_lvalue(right)
+            }
             _ => false,
         }
     }
@@ -2313,6 +2353,9 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_primary()?
         };
+        // After a `?.`, the rest of the chain's member links are optional too, so a `null` short-
+        // circuits the whole chain: `n?.a.b` and `n?.f()` are `null` when `n` is (#788).
+        let mut in_optional_chain = false;
         while let Some(kind) = self.peek_kind() {
             match kind {
                 // `expr as Type` — a type assertion. Gradual + erased: consume the type and keep the
@@ -2348,7 +2391,8 @@ impl<'a> Parser<'a> {
                     };
                 }
                 TokenKind::Dot | TokenKind::OptionalChain => {
-                    let optional = kind == TokenKind::OptionalChain;
+                    in_optional_chain |= kind == TokenKind::OptionalChain;
+                    let optional = in_optional_chain;
                     self.advance();
                     let prop_tok = self.expect_ident_or_type_member_name()?;
                     let prop = prop_tok.literal.clone().ok_or("Expected property name")?;
@@ -2380,6 +2424,11 @@ impl<'a> Parser<'a> {
                         optional: false,
                         span: Span { start, end },
                     };
+                }
+                // No line break before a postfix `++`/`--`: on the next line it is a prefix
+                // operator starting a new statement (#787).
+                TokenKind::PlusPlus | TokenKind::MinusMinus if self.next_on_new_line() => {
+                    break;
                 }
                 TokenKind::PlusPlus | TokenKind::MinusMinus => {
                     let is_inc = kind == TokenKind::PlusPlus;
@@ -2651,6 +2700,11 @@ impl<'a> Parser<'a> {
                                     end: key_tok.span.end,
                                 };
                                 (k, sp, true)
+                            }
+                            // A keyword key (`{ default: 1 }`, #781); never shorthand.
+                            _ if is_word(key_tok) => {
+                                let k = key_tok.literal.clone().ok_or("Expected key")?;
+                                (k, Span { start: key_tok.span.start, end: key_tok.span.end }, false)
                             }
                             TokenKind::String => {
                                 let k = key_tok.literal.clone().ok_or("Expected string key")?;

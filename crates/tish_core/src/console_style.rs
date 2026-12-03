@@ -48,6 +48,27 @@ pub fn use_console_colors() -> bool {
     *CONSOLE_USES_COLORS.get_or_init(|| std::io::stdout().is_terminal())
 }
 
+/// Whether a `console` method prints under `TISH_LOG_LEVEL` (#792), for `level` 0 = debug, 1 = info,
+/// 2 = log, 3 = warn, 4 = error. The variable takes those names or numbers; the default is `log`,
+/// and `error` always prints. Read once, like the color check.
+#[cfg(not(feature = "portable"))]
+pub fn console_level_enabled(level: u8) -> bool {
+    static MIN: OnceLock<u8> = OnceLock::new();
+    level >= *MIN.get_or_init(|| match std::env::var("TISH_LOG_LEVEL").as_deref() {
+        Ok("debug" | "0") => 0,
+        Ok("info" | "1") => 1,
+        Ok("warn" | "3") => 3,
+        Ok("error" | "4") => 4,
+        _ => 2,
+    })
+}
+
+/// No environment under `portable`: the default level, `log`.
+#[cfg(feature = "portable")]
+pub fn console_level_enabled(level: u8) -> bool {
+    level >= 2
+}
+
 /// No ANSI colors under `portable`: `console.log` goes to the mGBA debug log
 /// (`agb::println!`), which is plain text.
 #[cfg(feature = "portable")]

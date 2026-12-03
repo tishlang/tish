@@ -1,0 +1,7 @@
+let m = new Map([["a", 1], ["b", 2]])
+m.forEach((v, k) => console.log(k, v))
+let s = new Set([3, 4])
+s.forEach((v, k) => console.log(v, k))
+let total = 0
+m.forEach((v) => { total = total + v })
+console.log(total)

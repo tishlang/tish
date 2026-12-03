@@ -3539,6 +3539,7 @@ dependencies = [
  "tishlang_ast",
  "tishlang_opt",
  "tishlang_parser",
+ "tishlang_resolve",
  "tishlang_ui",
 ]
 
