@@ -112,9 +112,9 @@ pub fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
     let now = Instant::now();
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
-        // Only the earliest due timer (ties by registration order), so the caller runs the
-        // microtasks it settles before the next timer, as in JS. REGISTRY is a HashMap, so taking
-        // every due timer also fired them in arbitrary order.
+        // Only the earliest due timer (ties by registration order): a timer cleared by an earlier
+        // callback must not fire, and REGISTRY is a HashMap, so taking every due timer at once also
+        // fired them in arbitrary order.
         let due: Vec<_> = reg
             .iter()
             .filter(|(_, e)| e.due <= now)

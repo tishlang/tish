@@ -1,29 +1,20 @@
-// #789: after the main script, the program keeps running pending timers and the `.then`
-// handlers of promises they settle, then exits.
-let runs = 0
+// #789: after the main script, the program runs pending timers in due order, then exits.
 console.log("start")
 setTimeout(() => console.log("timer 30"), 30)
 setTimeout(() => console.log("timer 0"), 0)
-const late = new Promise((resolve) => setTimeout(() => resolve("late"), 10))
-const counted = late.then((v) => {
-  runs = runs + 1
-  return v + "!"
-})
-counted.then((v) => console.log("then", v)).then(() => console.log("chained"))
-late.finally(() => console.log("finally"))
-const failing = new Promise((resolve, reject) => setTimeout(() => reject("boom"), 15))
-failing.catch((e) => console.log("caught", e))
 setTimeout(() => {
-  counted.then(() => counted.then(() => console.log("handler runs:", runs)))
-}, 20)
-// The interval finishes well after every other timer (its ticks drift later under load).
+  console.log("timer 10")
+  setTimeout(() => console.log("nested 5"), 5)
+}, 10)
+const cancelled = setTimeout(() => console.log("never"), 20)
+clearTimeout(cancelled)
+// clearInterval from inside the interval's own callback stops it.
 let ticks = 0
 const id = setInterval(() => {
   ticks = ticks + 1
   if (ticks === 3) {
     clearInterval(id)
-    console.log("interval done")
+    console.log("interval done", ticks)
   }
 }, 50)
-new Promise(() => {})
 console.log("end")

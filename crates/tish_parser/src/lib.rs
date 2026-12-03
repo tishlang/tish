@@ -28,19 +28,6 @@ pub fn parse_with_options(source: &str, options: LexerOptions) -> Result<Program
     parser.parse_program()
 }
 
-/// Like [`parse`], and also returns the source start `(line, col)` of every statement the parser
-/// desugared (`?.` chains, prefix `++obj.x`). The AST of such a statement is not the syntax as written, so a tool that
-/// prints source back (the formatter) should keep those statements verbatim.
-pub fn parse_with_lowered(source: &str) -> Result<(Program, Vec<(usize, usize)>), String> {
-    let options = LexerOptions::from_env();
-    let lexer = Lexer::with_options(source, options);
-    let tokens: Result<Vec<_>, _> = lexer.collect();
-    let tokens = tokens?;
-    let mut parser = Parser::with_offside(&tokens, !options.ignore_indent);
-    let program = parser.parse_program()?;
-    Ok((program, parser.take_lowered()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

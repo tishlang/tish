@@ -1167,10 +1167,10 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
         );
     }
 
-    // `Promise` is a language builtin, not a sandboxed capability: async functions settle one
-    // (#791), so it is in scope whenever the promise runtime is compiled in, like `RegExp` below.
     #[cfg(any(feature = "http", feature = "promise"))]
-    g.insert("Promise".into(), tishlang_runtime::promise_object());
+    if promise_allowed(enabled) {
+        g.insert("Promise".into(), tishlang_runtime::promise_object());
+    }
 
     // `RegExp(pattern, flags)` constructor. A language feature (not a sandboxed capability),
     // so it's available whenever the `regex` feature is compiled — matching the interpreter.
@@ -1888,20 +1888,18 @@ impl Vm {
         Ok(())
     }
 
-    /// Finish the program the way JS does after its main script: run settled `.then` handlers and
-    /// pending timers until nothing is left (#789). CLI-style entry points call this once after
-    /// [`Self::run`]; GUI hosts and servers pump timers from their own loops instead.
-    pub fn run_event_loop(&mut self) {
-        #[cfg(any(feature = "timers", feature = "promise"))]
-        if cap_allows(self.capabilities.as_ref(), "timers")
-            || cap_allows(self.capabilities.as_ref(), "http")
-        {
-            tishlang_runtime::run_event_loop();
-        }
-    }
-
     pub fn run(&mut self, chunk: &Chunk) -> Result<Value, String> {
         self.run_with_options(chunk, false)
+    }
+
+    /// Run pending `setTimeout` / `setInterval` callbacks until none are left (#789), as the
+    /// interpreter does. Program entry points (`tish run`, compiled binaries, WASI) call this once
+    /// after [`Self::run`]; GUI hosts and servers pump timers from their own loops instead.
+    pub fn run_pending_timers(&mut self) {
+        #[cfg(feature = "timers")]
+        if cap_allows(self.capabilities.as_ref(), "timers") {
+            tishlang_runtime::run_pending_timers();
+        }
     }
 
     /// Run a chunk using this VM's capability set. `repl_mode` persists top-level `let` across REPL lines.
@@ -4897,16 +4895,8 @@ fn get_member(obj: &Value, key: &Arc<str>) -> Result<Value, String> {
                 }))
             }
             // Properties mirror the interpreter (eval.rs get_prop RegExp arm) exactly.
-            "toString" => {
-                let rc = re.clone();
-                Ok(Value::native(move |_args: &[Value]| {
-                    Value::String(rc.borrow().to_js_string().into())
-                }))
-            }
-            "source" => Ok(Value::String(re.borrow().display_source().into())),
+            "source" => Ok(Value::String(re.borrow().source.clone().into())),
             "flags" => Ok(Value::String(re.borrow().flags_string().into())),
-            "hasIndices" => Ok(Value::Bool(re.borrow().flags.has_indices)),
-            "unicodeSets" => Ok(Value::Bool(re.borrow().flags.unicode_sets)),
             "lastIndex" => Ok(Value::Number(re.borrow().last_index as f64)),
             "global" => Ok(Value::Bool(re.borrow().flags.global)),
             "ignoreCase" => Ok(Value::Bool(re.borrow().flags.ignore_case)),
@@ -4928,12 +4918,6 @@ fn get_member(obj: &Value, key: &Arc<str>) -> Result<Value, String> {
                 let pc = Arc::clone(p);
                 Ok(Value::native(move |args| {
                     tishlang_runtime::promise_instance_catch(&pc, args)
-                }))
-            }
-            "finally" => {
-                let pc = Arc::clone(p);
-                Ok(Value::native(move |args| {
-                    tishlang_runtime::promise_instance_finally(&pc, args)
                 }))
             }
             _ => Err(format!("Property '{}' not found", key)),
@@ -4987,11 +4971,6 @@ fn set_member(obj: &Value, key: &Arc<str>, val: Value) -> Result<(), String> {
                 return Ok(());
             }
             Err(format!("Cannot set property of {}", obj.type_name()))
-        }
-        #[cfg(feature = "regex")]
-        Value::RegExp(re) if key.as_ref() == "lastIndex" => {
-            re.borrow_mut().last_index = tishlang_runtime::regexp_last_index_from(&val);
-            Ok(())
         }
         _ => Err(format!("Cannot set property of {}", obj.type_name())),
     }

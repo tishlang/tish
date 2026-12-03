@@ -23,10 +23,7 @@ use tishlang_ast::Program;
 /// still need the former so [`tishlang_cranelift_runtime`] links `tishlang_vm` with matching gates.
 fn merged_embed_runtime_features(cli: &[String], program: &Program) -> Vec<String> {
     let mut out = cli.to_vec();
-    for f in tishlang_compile::extract_native_import_features(program)
-        .into_iter()
-        .chain(tishlang_compile::extract_implied_features(program))
-    {
+    for f in tishlang_compile::extract_native_import_features(program) {
         if !out.contains(&f) {
             out.push(f);
         }
@@ -294,10 +291,7 @@ pub fn compile_program_to_native(
                 tishlang_compile::compute_native_build_artifacts(&program, root, &native_modules)
                     .map_err(|e| NativeError { message: e })?;
             let mut all_features = features.to_vec();
-            for f in tishlang_compile::extract_native_import_features(&program)
-                .into_iter()
-                .chain(tishlang_compile::extract_implied_features(&program))
-            {
+            for f in tishlang_compile::extract_native_import_features(&program) {
                 if !all_features.contains(&f) {
                     all_features.push(f);
                 }

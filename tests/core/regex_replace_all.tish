@@ -1,0 +1,14 @@
+// #795: replaceAll with a RegExp replaces every match; an invalid pattern throws a TypeError.
+console.log("a-b-c".replaceAll(/-/g, "+"))
+console.log("a-b-c".replaceAll(/-/, "+"))
+console.log("a1b22".replaceAll(/(\d+)/g, "[$1]"))
+console.log("a1b22".replaceAll(/\d/, (m) => "<" + m + ">"))
+console.log("a-b-c".replaceAll("-", "+"))
+const re = /-/
+console.log("x-y-z".replace(re, "+"), re.global)
+try {
+  const r = new RegExp("(")
+  console.log("no throw", r)
+} catch (e) {
+  console.log("threw", e.name)
+}

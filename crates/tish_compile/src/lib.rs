@@ -96,7 +96,7 @@ pub use platform_resolve::{
 pub use resolve::{
     cargo_export_fn_name, compute_native_build_artifacts, detect_cycles, ensure_tish_canvas_module,
     export_name_to_rust_ident, extract_native_import_features, format_rust_dependencies_toml,
-    check_feature_gated_globals, extract_implied_features, FEATURE_GATED_GLOBALS,
+    check_feature_gated_globals, FEATURE_GATED_GLOBALS,
     generate_native_wrapper_rs, has_external_native_imports, has_native_imports,
     ffi_native_specs, infer_native_module_exports, is_builtin_native_spec, is_cargo_native_spec,
     is_ffi_native_spec, is_native_import,

@@ -35,8 +35,6 @@ mod json;
 mod macros;
 mod shape;
 mod uri;
-#[cfg(feature = "regex")]
-pub mod regexp;
 mod value;
 mod vmref;
 
@@ -443,15 +441,6 @@ pub fn type_error(message: impl Into<String>) -> Value {
         Arc::from("message"),
         Value::String(message.into().into()),
     );
-    Value::object(e)
-}
-
-/// A catchable `SyntaxError` (`{ name: "SyntaxError", message }`), e.g. an invalid `RegExp` pattern or
-/// flags (#795). Same shape as [`type_error`] so every backend throws the same object.
-pub fn syntax_error(message: impl Into<String>) -> Value {
-    let mut e = ObjectMap::default();
-    e.insert(Arc::from("name"), Value::String("SyntaxError".into()));
-    e.insert(Arc::from("message"), Value::String(message.into().into()));
     Value::object(e)
 }
 

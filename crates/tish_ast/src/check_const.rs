@@ -1,69 +1,78 @@
-//! #780: writing to a `const` throws `TypeError: Assignment to constant variable.` at run time, as
-//! in JS.
+//! #780: a write to a `const` binding is a compile error.
 //!
-//! The VM and the interpreter check this themselves. The native backends bind a `const` as an
-//! immutable Rust `let`, so a write to one failed in rustc (`E0594`) instead of throwing. This pass
-//! rewrites each write to a `const` binding into a call that evaluates the right-hand side (its
-//! effects happen, as in JS) and then throws:
+//! The interpreter reports it when the write runs. The bytecode compiler and the native backends
+//! check the whole program up front instead: the VM used to let the write through, and native output
+//! binds a `const` as an immutable Rust `let`, so it failed inside rustc (`E0594`) rather than with a
+//! Tish error.
 //!
-//! ```text
-//! c = v      →  ((__tish_const_rhs) => { throw new TypeError("Assignment to constant variable.") })(v)
-//! c++ / ++c  →  (() => { throw new TypeError("Assignment to constant variable.") })()
-//! ```
-//!
-//! Bindings are resolved lexically: a `let`, parameter, function or catch binding of the same name
-//! in an inner scope shadows the `const`.
+//! Bindings are resolved lexically: a `let`, parameter, function or catch binding of the same name in
+//! an inner scope shadows the `const`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::*;
 
-const MESSAGE: &str = "Assignment to constant variable.";
-const RHS: &str = "__tish_const_rhs";
+/// The first write to a `const` binding in a program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstAssignment {
+    pub name: Arc<str>,
+    pub span: Span,
+}
 
-/// Rewrite every write to a `const` binding in `stmts` (see the module docs).
-pub fn lower_const_assignments(stmts: &mut [Statement]) {
-    let mut scopes = Scopes(vec![HashMap::new()]);
-    for s in stmts.iter_mut() {
-        scopes.stmt(s);
+impl std::fmt::Display for ConstAssignment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Cannot assign to const variable: {} (line {}, column {})",
+            self.name, self.span.start.0, self.span.start.1
+        )
     }
 }
 
-/// A copy of `stmts` with [`lower_const_assignments`] applied, or `None` when nothing writes to a
-/// `const` (so callers can skip the clone).
-pub fn lowered_const_copy(stmts: &[Statement]) -> Option<Vec<Statement>> {
-    let mut out = stmts.to_vec();
-    lower_const_assignments(&mut out);
-    if out == stmts {
-        None
-    } else {
-        Some(out)
+/// Find the first write to a `const` binding in `stmts`, if any (see the module docs).
+pub fn find_const_assignment(stmts: &[Statement]) -> Option<ConstAssignment> {
+    let mut scopes = Scopes { frames: vec![HashMap::new()], found: None };
+    for s in stmts {
+        scopes.stmt(s);
+        if scopes.found.is_some() {
+            break;
+        }
     }
+    scopes.found
 }
 
 /// Innermost scope last; each maps a name to whether it is a `const`.
-struct Scopes(Vec<HashMap<Arc<str>, bool>>);
+struct Scopes {
+    frames: Vec<HashMap<Arc<str>, bool>>,
+    found: Option<ConstAssignment>,
+}
 
 impl Scopes {
     fn declare(&mut self, name: &Arc<str>, is_const: bool) {
-        if let Some(top) = self.0.last_mut() {
+        if let Some(top) = self.frames.last_mut() {
             top.insert(Arc::clone(name), is_const);
         }
     }
 
     fn is_const(&self, name: &str) -> bool {
-        self.0
+        self.frames
             .iter()
             .rev()
             .find_map(|frame| frame.get(name).copied())
             .unwrap_or(false)
     }
 
+    fn write(&mut self, name: &Arc<str>, span: Span) {
+        if self.found.is_none() && self.is_const(name) {
+            self.found = Some(ConstAssignment { name: Arc::clone(name), span });
+        }
+    }
+
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
-        self.0.push(HashMap::new());
+        self.frames.push(HashMap::new());
         f(self);
-        self.0.pop();
+        self.frames.pop();
     }
 
     fn declare_params(&mut self, params: &[FunParam]) {
@@ -74,11 +83,11 @@ impl Scopes {
         }
     }
 
-    fn params(&mut self, params: &mut [FunParam]) {
+    fn params(&mut self, params: &[FunParam]) {
         for p in params {
             match p {
                 FunParam::Simple(tp) => {
-                    if let Some(e) = &mut tp.default {
+                    if let Some(e) = &tp.default {
                         self.expr(e);
                     }
                 }
@@ -88,13 +97,13 @@ impl Scopes {
         }
     }
 
-    fn stmts(&mut self, stmts: &mut [Statement]) {
+    fn stmts(&mut self, stmts: &[Statement]) {
         for s in stmts {
             self.stmt(s);
         }
     }
 
-    fn stmt(&mut self, s: &mut Statement) {
+    fn stmt(&mut self, s: &Statement) {
         match s {
             Statement::Block { statements, .. } => self.scoped(|sc| sc.stmts(statements)),
             // `let a = 1, b = 2` declares into the enclosing scope.
@@ -164,7 +173,7 @@ impl Scopes {
             Statement::Switch { expr, cases, default_body, .. } => {
                 self.expr(expr);
                 self.scoped(|sc| {
-                    for (c, b) in cases.iter_mut() {
+                    for (c, b) in cases.iter() {
                         if let Some(c) = c {
                             sc.expr(c);
                         }
@@ -189,7 +198,7 @@ impl Scopes {
                     self.scoped(|sc| sc.stmt(f));
                 }
             }
-            Statement::Export { declaration, .. } => match declaration.as_mut() {
+            Statement::Export { declaration, .. } => match declaration.as_ref() {
                 ExportDeclaration::Named(s) => self.stmt(s),
                 ExportDeclaration::Default(e) => self.expr(e),
                 _ => {}
@@ -203,7 +212,7 @@ impl Scopes {
         }
     }
 
-    fn args(&mut self, args: &mut [CallArg]) {
+    fn args(&mut self, args: &[CallArg]) {
         for a in args {
             match a {
                 CallArg::Expr(e) | CallArg::Spread(e) => self.expr(e),
@@ -211,27 +220,18 @@ impl Scopes {
         }
     }
 
-    fn expr(&mut self, e: &mut Expr) {
+    fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Assign { name, value, span }
             | Expr::CompoundAssign { name, value, span, .. }
             | Expr::LogicalAssign { name, value, span, .. } => {
                 self.expr(value);
-                if self.is_const(name) {
-                    let span = *span;
-                    let rhs = std::mem::replace(value.as_mut(), Expr::Literal { value: Literal::Null, span });
-                    *e = throwing_call(Some(rhs), span);
-                }
+                self.write(name, *span);
             }
             Expr::PostfixInc { name, span }
             | Expr::PostfixDec { name, span }
             | Expr::PrefixInc { name, span }
-            | Expr::PrefixDec { name, span } => {
-                if self.is_const(name) {
-                    let span = *span;
-                    *e = throwing_call(None, span);
-                }
-            }
+            | Expr::PrefixDec { name, span } => self.write(name, *span),
             Expr::Binary { left, right, .. } | Expr::NullishCoalesce { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -313,7 +313,7 @@ impl Scopes {
         }
     }
 
-    fn jsx_children(&mut self, children: &mut [JsxChild]) {
+    fn jsx_children(&mut self, children: &[JsxChild]) {
         for c in children {
             if let JsxChild::Expr(x) = c {
                 self.expr(x);
@@ -322,46 +322,13 @@ impl Scopes {
     }
 }
 
-/// `((__tish_const_rhs) => { throw new TypeError(MESSAGE) })(rhs)`, or the no-argument form.
-fn throwing_call(rhs: Option<Expr>, span: Span) -> Expr {
-    let throw = Statement::Throw {
-        value: Expr::New {
-            callee: Box::new(Expr::Ident { name: Arc::from("TypeError"), span }),
-            args: vec![CallArg::Expr(Expr::Literal {
-                value: Literal::String(Arc::from(MESSAGE)),
-                span,
-            })],
-            span,
-        },
-        span,
-    };
-    let (params, args) = match rhs {
-        Some(v) => (
-            vec![FunParam::Simple(TypedParam {
-                name: Arc::from(RHS),
-                name_span: span,
-                type_ann: None,
-                default: None,
-            })],
-            vec![CallArg::Expr(v)],
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-    Expr::Call {
-        callee: Box::new(Expr::ArrowFunction {
-            async_: false,
-            params,
-            body: ArrowBody::Block(Box::new(Statement::Block { statements: vec![throw], span })),
-            span,
-        }),
-        args,
-        span,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check(stmts: Vec<Statement>) -> Option<Arc<str>> {
+        find_const_assignment(&stmts).map(|c| c.name)
+    }
 
     fn ident(n: &str) -> Expr {
         Expr::Ident { name: Arc::from(n), span: Span::default() }
@@ -386,22 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_const_writes_and_respects_shadowing() {
-        let mut prog = vec![
-            decl("c", false),
-            decl("l", true),
-            assign("c"),
-            assign("l"),
-            Statement::Block { statements: vec![decl("c", true), assign("c")], span: Span::default() },
-        ];
-        lower_const_assignments(&mut prog);
-        let is_throwing = |s: &Statement| {
-            matches!(s, Statement::ExprStmt { expr: Expr::Call { callee, .. }, .. }
-                if matches!(callee.as_ref(), Expr::ArrowFunction { .. }))
-        };
-        assert!(is_throwing(&prog[2]), "write to const not rewritten");
-        assert!(!is_throwing(&prog[3]), "write to let rewritten");
-        let Statement::Block { statements, .. } = &prog[4] else { panic!() };
-        assert!(!is_throwing(&statements[1]), "shadowing let ignored");
+    fn finds_const_writes_and_respects_shadowing() {
+        assert_eq!(check(vec![decl("c", false), assign("c")]).as_deref(), Some("c"));
+        assert_eq!(check(vec![decl("l", true), assign("l")]), None);
+        let shadowed =
+            Statement::Block { statements: vec![decl("c", true), assign("c")], span: Span::default() };
+        assert_eq!(check(vec![decl("c", false), shadowed]), None);
     }
 }

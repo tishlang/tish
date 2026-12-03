@@ -63,79 +63,40 @@ pub fn sleep_with_drain(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// Run settled `.then` / `.catch` / `.finally` handlers, then all due timer callbacks (e.g. from an
-/// AppKit / GUI event pump, or after the main script). Never blocks.
+/// Run all due timer callbacks (e.g. from an AppKit / GUI event pump). Never blocks.
 #[inline]
 pub fn drain_timers() {
-    run_ready_reactions();
-    // One timer at a time, each followed by the handlers it settled (bounded: a timer that keeps
-    // scheduling due timers must not starve the caller).
+    // One timer at a time (bounded, so a timer that keeps scheduling due timers cannot starve the
+    // caller): a timer cleared by an earlier callback in the same pass does not fire.
     for _ in 0..64 {
         if !take_due_timers_and_run() {
             break;
         }
-        run_ready_reactions();
     }
 }
 
-/// Run the `.then` handlers whose promise has settled, including ones those handlers make ready.
-fn run_ready_reactions() {
-    #[cfg(any(feature = "http", feature = "promise"))]
-    for _ in 0..64 {
-        if !matches!(crate::promise::run_reactions(false), crate::promise::ReactionStep::Ran) {
-            break;
-        }
-    }
-}
-
-/// Run the program's event loop to completion, as JS does after the main script: `.then` /
-/// `.catch` / `.finally` handlers whose promise has settled, due `setTimeout` / `setInterval`
-/// callbacks (sleeping until the next one is due), and handlers waiting on I/O or worker
-/// threads. Returns when nothing is left that can run — a promise nothing will ever settle does
-/// not keep the program alive (#789).
-///
-/// CLI entry points call this once after the main chunk. GUI hosts and servers keep pumping
-/// [`drain_timers`] from their own loops instead.
-pub fn run_event_loop() {
+/// Run pending `setTimeout` / `setInterval` callbacks until none are left, sleeping until the next
+/// one is due (#789). Program entry points (`tish run`, compiled binaries, WASI) call this once after
+/// the main script, so a timer is not dropped just because the script ended first. GUI hosts and
+/// servers keep pumping [`drain_timers`] from their own loops instead.
+pub fn run_pending_timers() {
     loop {
-        #[cfg(any(feature = "http", feature = "promise"))]
-        if let crate::promise::ReactionStep::Ran = crate::promise::run_reactions(false) {
+        if take_due_timers_and_run() {
             continue;
         }
-        if !take_due_timers_and_run() {
-            match next_due_instant() {
-                Some(due) => {
-                    // A handler waiting on I/O may settle first; poll it while the timer waits.
-                    #[cfg(any(feature = "http", feature = "promise"))]
-                    {
-                        let wait = due.saturating_duration_since(Instant::now());
-                        if let crate::promise::ReactionStep::Blocked =
-                            crate::promise::run_reactions(false)
-                        {
-                            std::thread::sleep(wait.min(Duration::from_millis(5)));
-                            continue;
-                        }
-                    }
-                    let now = Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
-                    }
-                }
-                None => {
-                    #[cfg(any(feature = "http", feature = "promise"))]
-                    if let crate::promise::ReactionStep::Ran = crate::promise::run_reactions(true) {
-                        continue;
-                    }
-                    return;
+        match next_due_instant() {
+            Some(due) => {
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
                 }
             }
+            None => return,
         }
     }
 }
 
-/// Run the earliest due timer, if any; `true` if one ran. One at a time, so the event loop runs
-/// the promise handlers a callback settles before the next timer (and a timer cleared by one of
-/// them does not fire).
+/// Run the earliest due timer (ties by registration order), if any; `true` if one ran.
 fn take_due_timers_and_run() -> bool {
     let next = REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();

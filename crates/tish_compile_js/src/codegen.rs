@@ -52,6 +52,10 @@ struct Codegen {
     /// ESM only: the type names each module in the project declares or re-exports (by canonical path).
     /// Types do not exist at runtime, so importing one by name is dropped from the emitted `import`.
     type_names: std::sync::Arc<TypeNames>,
+    /// The link nodes (by address) of the optional chains being emitted (#788). JS short-circuits a
+    /// chain natively, but only if no parentheses split it, so its links are emitted bare and only
+    /// the root gets the `(… ?? null)` that turns JS's `undefined` into `null`.
+    oc_chain_nodes: std::collections::HashSet<usize>,
 }
 
 /// Per module (canonical path), the names that are types there.
@@ -78,6 +82,7 @@ impl Codegen {
             project_root: PathBuf::new(),
             jsx_import_source: DEFAULT_JSX_IMPORT_SOURCE.to_string(),
             type_names: Default::default(),
+            oc_chain_nodes: Default::default(),
         }
     }
 
@@ -97,6 +102,7 @@ impl Codegen {
             project_root,
             jsx_import_source,
             type_names: Default::default(),
+            oc_chain_nodes: Default::default(),
         }
     }
 
@@ -493,15 +499,9 @@ impl Codegen {
                 self.indent += 1;
                 self.emit_statement(body)?;
                 self.indent -= 1;
-                if let Some(cb) = catch_body {
-                    match catch_param {
-                        Some(param) => {
-                            let p = Self::escape_ident(param.as_ref());
-                            self.writeln(&format!("}} catch ({}) {{", p));
-                        }
-                        // `catch { … }` (optional catch binding, #784)
-                        None => self.writeln("} catch {"),
-                    }
+                if let (Some(param), Some(cb)) = (catch_param, catch_body) {
+                    let p = Self::escape_ident(param.as_ref());
+                    self.writeln(&format!("}} catch ({}) {{", p));
                     self.indent += 1;
                     self.emit_statement(cb)?;
                     self.indent -= 1;
@@ -625,7 +625,38 @@ impl Codegen {
         )
     }
 
+    /// Whether `expr` is a link inside an optional chain being emitted (#788): emitted without its own
+    /// `(… ?? null)`, which would split the chain.
+    fn in_optional_chain(&self, expr: &Expr) -> bool {
+        self.oc_chain_nodes.contains(&(expr as *const Expr as usize))
+    }
+
+    /// The root of a chain with `?.` (#788): its links are emitted bare, so JS short-circuits the
+    /// whole chain, and the root alone is wrapped in `(… ?? null)`.
+    fn emit_optional_chain(&mut self, expr: &Expr) -> Result<String, CompileError> {
+        let mut links = Vec::new();
+        let mut cur = expr;
+        loop {
+            links.push(cur as *const Expr as usize);
+            cur = match cur {
+                Expr::Member { object, .. } | Expr::Index { object, .. } => object,
+                Expr::Call { callee, .. } => callee,
+                _ => break,
+            };
+        }
+        let added: Vec<usize> =
+            links.into_iter().filter(|p| self.oc_chain_nodes.insert(*p)).collect();
+        let code = self.emit_expr(expr);
+        for p in added {
+            self.oc_chain_nodes.remove(&p);
+        }
+        Ok(format!("({} ?? null)", code?))
+    }
+
     fn emit_expr(&mut self, expr: &Expr) -> Result<String, CompileError> {
+        if !self.in_optional_chain(expr) && tishlang_ast::chain_has_optional(expr) {
+            return self.emit_optional_chain(expr);
+        }
         Ok(match expr {
             Expr::Literal { value, .. } => match value {
                 // Rust's `{}` prints non-finite f64 as `inf` / `-inf` / `NaN`; only `NaN` is valid JS.
@@ -717,8 +748,13 @@ impl Codegen {
                 let arg_strs: Result<Vec<_>, _> =
                     args.iter().map(|a| self.emit_call_arg(a)).collect();
                 let arg_strs = arg_strs?.join(", ");
-                // Tish uses null for undefined (e.g. empty array pop/shift)
-                format!("({}({}) ?? null)", c, arg_strs)
+                if self.in_optional_chain(expr) {
+                    // Bare inside a `?.` chain; its root adds the `?? null`.
+                    format!("{}({})", c, arg_strs)
+                } else {
+                    // Tish uses null for undefined (e.g. empty array pop/shift)
+                    format!("({}({}) ?? null)", c, arg_strs)
+                }
             }
             Expr::New { callee, args, .. } => {
                 let c = self.emit_expr(callee)?;
@@ -764,7 +800,8 @@ impl Codegen {
                         if name.parse::<u32>().is_ok()
                             || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
                         {
-                            format!("{}[{:?}]", obj, name.as_ref())
+                            let sep = if *optional { "?." } else { "" };
+                            format!("{}{}[{:?}]", obj, sep, name.as_ref())
                         } else {
                             let sep = if *optional { "?." } else { "." };
                             format!("{}{}{}", obj, sep, name.as_ref())
@@ -775,12 +812,9 @@ impl Codegen {
                         format!("{}[{}]", obj, idx)
                     }
                 };
-                // Tish uses null where JS uses undefined for optional chaining short-circuit only
-                if *optional {
-                    format!("({} ?? null)", expr)
-                } else {
-                    expr
-                }
+                // A `?.` link is always inside its chain, whose root adds the `?? null` that turns
+                // JS's `undefined` into Tish's `null`.
+                expr
             }
             Expr::Index {
                 object,
@@ -791,9 +825,13 @@ impl Codegen {
                 let obj = self.emit_expr(object)?;
                 let idx = self.emit_expr(index)?;
                 let sep = if *optional { "?." } else { "" };
-                let expr = format!("{}{}[{}]", obj, sep, idx);
-                // Tish uses null for array holes / missing indices (JS returns undefined)
-                format!("({} ?? null)", expr)
+                let indexed = format!("{}{}[{}]", obj, sep, idx);
+                if self.in_optional_chain(expr) {
+                    indexed
+                } else {
+                    // Tish uses null for array holes / missing indices (JS returns undefined)
+                    format!("({} ?? null)", indexed)
+                }
             }
             Expr::Conditional {
                 cond,

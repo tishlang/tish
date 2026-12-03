@@ -140,14 +140,7 @@ pub struct Parser<'a> {
     /// Token index where the innermost statement being parsed starts (its header line's indent is
     /// what an indented body must exceed).
     stmt_start: usize,
-    /// Counter for parser-generated temporaries (`__tish_d0`, …).
-    tmp_counter: usize,
-    /// Source start of every statement whose AST is a desugaring rather than the syntax as written
-    /// (`?.` chains, prefix `++obj.x`). Tooling that
-    /// prints source back (the formatter) keeps those statements verbatim.
-    lowered: Vec<(usize, usize)>,
 }
-
 
 /// Maximum expression/statement nesting the parser will descend before returning a catchable error.
 /// Deep enough for any realistic hand-written or generated source; shallow enough that the descent
@@ -162,6 +155,11 @@ const STACK_RED_ZONE: usize = 256 * 1024;
 const STACK_GROW: usize = 2 * 1024 * 1024;
 
 impl<'a> Parser<'a> {
+    /// A parser with indentation blocks on (the default; see [`Self::with_offside`]).
+    pub fn new(tokens: &'a [Token]) -> Self {
+        Self::with_offside(tokens, true)
+    }
+
     /// A parser with the off-side rule (indentation blocks) on or off.
     pub fn with_offside(tokens: &'a [Token], offside: bool) -> Self {
         Self {
@@ -174,31 +172,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             offside,
             stmt_start: 0,
-            tmp_counter: 0,
-            lowered: Vec::new(),
         }
-    }
-
-    /// Record that the statement being parsed was desugared (see [`Parser::lowered`]).
-    fn mark_lowered(&mut self) {
-        if let Some(t) = self.tokens.get(self.stmt_start) {
-            if self.lowered.last() != Some(&t.span.start) {
-                self.lowered.push(t.span.start);
-            }
-        }
-    }
-
-    /// Source starts of the statements that were desugared while parsing.
-    pub fn take_lowered(&mut self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut self.lowered)
-    }
-
-    /// A fresh parser-generated binding name (never a valid user identifier collision in practice).
-    fn fresh_temp(&mut self, kind: &str) -> Arc<str> {
-        self.mark_lowered();
-        let n = self.tmp_counter;
-        self.tmp_counter += 1;
-        Arc::from(format!("__tish_{kind}{n}").as_str())
     }
 
     /// Whether `t` can be a property name after `.`/`?.` or an object key: any IdentifierName,
@@ -706,10 +680,10 @@ impl<'a> Parser<'a> {
         let mut props = Vec::new();
 
         while !matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
-            // The key may be any IdentifierName (`{ default: d }`, #781) or a string.
+            // The key may be any IdentifierName, reserved words included: `{ default: d }` (#781).
             let key_tok = self.advance().ok_or("Expected property name in pattern")?;
             let is_keyword_key = key_tok.kind != TokenKind::Ident;
-            if !(Self::is_identifier_name_token(key_tok) || key_tok.kind == TokenKind::String) {
+            if !Self::is_identifier_name_token(key_tok) {
                 return Err(format!(
                     "Expected property name in destructuring pattern, got {:?}",
                     key_tok.kind
@@ -2293,7 +2267,6 @@ impl<'a> Parser<'a> {
             // #304: prefix `++obj.x` / `--arr[i]` on a member/index target. Desugars to a
             // read-modify-write, which yields the NEW value — exactly prefix semantics.
             if Self::is_desugarable_member_target(&operand) {
-                self.mark_lowered();
                 let span = Span {
                     start: span_start,
                     end: operand.span().end,
@@ -2473,94 +2446,10 @@ impl<'a> Parser<'a> {
         self.parse_postfix_links(expr)
     }
 
-    /// `base?.rest` short-circuits the WHOLE chain (#788): when `base` is null the result is null
-    /// and nothing after `?.` runs — `n?.f()`, `n?.a.b`, `n?.[k]()`. Lowered to
-    /// `base === null ? null : base.rest`; a base with side effects is bound once via an inline
-    /// arrow (`((t) => t === null ? null : t.rest)(base)`) so it is evaluated exactly once.
-    fn parse_optional_chain(&mut self, base: Expr) -> Result<Expr, String> {
-        self.mark_lowered();
-        let span = base.span();
-        let (head, temp) = if Self::is_pure_expr(&base) {
-            (base.clone(), None)
-        } else {
-            let t = self.fresh_temp("oc");
-            (Expr::Ident { name: Arc::clone(&t), span }, Some(t))
-        };
-        // The first link, applied to the head without `?.`.
-        let first = match self.peek_kind() {
-            Some(TokenKind::LBracket) => {
-                self.advance();
-                let index = self.parse_expr()?;
-                self.expect(TokenKind::RBracket)?;
-                Expr::Index {
-                    object: Box::new(head.clone()),
-                    index: Box::new(index),
-                    optional: false,
-                    span: Span { start: span.start, end: self.previous_span_end() },
-                }
-            }
-            Some(TokenKind::LParen) => {
-                // `f?.(args)`: re-enter the link loop with the call as the first link.
-                head.clone()
-            }
-            _ => {
-                let prop_tok = self.expect_ident_or_type_member_name()?;
-                let prop = prop_tok.literal.clone().ok_or("Expected property name")?;
-                let prop_span = Span { start: prop_tok.span.start, end: prop_tok.span.end };
-                Expr::Member {
-                    object: Box::new(head.clone()),
-                    prop: MemberProp::Name { name: prop, span: prop_span },
-                    optional: false,
-                    span: Span { start: span.start, end: self.previous_span_end() },
-                }
-            }
-        };
-        let chain = self.parse_postfix_links(first)?;
-        let end = self.previous_span_end();
-        let whole = Span { start: span.start, end };
-        let null_lit = Expr::Literal { value: Literal::Null, span: whole };
-        let guard = |subject: Expr, chain: Expr| Expr::Conditional {
-            cond: Box::new(Expr::Binary {
-                left: Box::new(subject),
-                op: BinOp::StrictEq,
-                right: Box::new(null_lit.clone()),
-                span: whole,
-            }),
-            then_branch: Box::new(null_lit.clone()),
-            else_branch: Box::new(chain),
-            span: whole,
-        };
-        Ok(match temp {
-            None => guard(head, chain),
-            Some(t) => Expr::Call {
-                callee: Box::new(Expr::ArrowFunction {
-                    async_: false,
-                    params: vec![FunParam::Simple(TypedParam {
-                        name: Arc::clone(&t),
-                        name_span: span,
-                        type_ann: None,
-                        default: None,
-                    })],
-                    body: ArrowBody::Expr(Box::new(guard(
-                        Expr::Ident { name: Arc::clone(&t), span },
-                        chain,
-                    ))),
-                    span: whole,
-                }),
-                args: vec![CallArg::Expr(base)],
-                span: whole,
-            },
-        })
-    }
-
     /// The member / index / call / postfix links after a primary expression.
     fn parse_postfix_links(&mut self, mut expr: Expr) -> Result<Expr, String> {
         while let Some(kind) = self.peek_kind() {
             match kind {
-                TokenKind::OptionalChain => {
-                    self.advance();
-                    return self.parse_optional_chain(expr);
-                }
                 // `expr as Type` — a type assertion. Gradual + erased: consume the type and keep the
                 // expression unchanged (no runtime effect; the checker is already lenient on what it
                 // can't prove, so the assertion's only job — silencing a strict error — is moot).
@@ -2593,8 +2482,8 @@ impl<'a> Parser<'a> {
                         span: Span { start, end },
                     };
                 }
-                TokenKind::Dot => {
-                    let optional = false;
+                TokenKind::Dot | TokenKind::OptionalChain => {
+                    let optional = kind == TokenKind::OptionalChain;
                     self.advance();
                     let prop_tok = self.expect_ident_or_type_member_name()?;
                     let prop = prop_tok.literal.clone().ok_or("Expected property name")?;

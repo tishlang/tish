@@ -31,7 +31,7 @@ extern "C" fn tish_run_chunk_impl(ptr: *const u8, len: usize) -> i32 {
             let mut vm = Vm::new();
             match vm.run(&chunk) {
                 Ok(_) => {
-                    vm.run_event_loop();
+                    vm.run_pending_timers();
                     0
                 }
                 Err(e) => {

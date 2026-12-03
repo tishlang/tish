@@ -1,5 +1,5 @@
-// #781 keywords as property names (Tish's own APIs: Set/Map .delete, Promise .catch/.finally,
-// Symbol.for), #787 prefix ++/--, #788 optional call, #780 const reassignment throws.
+// #781 keywords as property names (Tish's own APIs: Set/Map .delete, Symbol.for), #787 prefix
+// ++/--, #788 an optional link short-circuits the whole chain.
 
 // #781
 const kw = { default: 1, new: 2, if: 3, delete: 4 }
@@ -29,10 +29,3 @@ let evals = 0
 function get() { evals++; return null }
 console.log(get()?.x.y ?? "nil", evals)
 
-// #780
-const fixed = 1
-try {
-  fixed = 2
-} catch (err) {
-  console.log(err.name, err.message, fixed)
-}

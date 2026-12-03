@@ -879,20 +879,6 @@ pub const FEATURE_GATED_GLOBALS: &[(&str, &str)] = &[
     ("RegExp", "regex"),
 ];
 
-/// Capabilities a program needs because of what it USES rather than what it imports (#777).
-/// `regex` is the only one inferred: it is pure computation, not an I/O grant, a regex literal is
-/// syntax (it parses to `new RegExp(…)`), and `tish run` never gated it. I/O capabilities are never
-/// inferred: `--feature` exists to restrict them, so a missing one is reported by
-/// [`check_feature_gated_globals`] instead.
-pub fn extract_implied_features(program: &Program) -> Vec<String> {
-    let free = tishlang_resolve::collect_free_globals(program);
-    let mut out = Vec::new();
-    if free.contains("RegExp") {
-        out.push("regex".to_string());
-    }
-    out
-}
-
 /// Fail with a Tish-level error when `program` uses a host global whose capability is not in
 /// `features`, instead of letting the generated Rust fail with `E0425 cannot find value` (#777).
 /// `full` enables every capability. A program that declares its own `fetch` (etc.) is unaffected:

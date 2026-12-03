@@ -22,7 +22,7 @@ pub fn run_wasi(chunk: &[u8]) -> Result<(), String> {
     let chunk = deserialize(chunk)?;
     let mut vm = Vm::new();
     vm.run(&chunk)?;
-    vm.run_event_loop();
+    vm.run_pending_timers();
     Ok(())
 }
 

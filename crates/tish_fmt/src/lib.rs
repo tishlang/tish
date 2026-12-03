@@ -1,6 +1,6 @@
 //! Pretty-print Tish AST to source. Style: 2-space indent, braces for blocks, trailing newline.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use tishlang_ast::{
     ArrayElement, ArrowBody, BinOp, CallArg, CompoundOp, DestructElement, DestructPattern,
@@ -30,7 +30,7 @@ type BraceMap = HashMap<(usize, usize), (usize, usize)>;
 
 /// Format Tish source. On parse error, returns the parser message.
 pub fn format_source(source: &str) -> Result<String, String> {
-    let (program, lowered) = tishlang_parser::parse_with_lowered(source)?;
+    let program = tishlang_parser::parse(source)?;
     let (comments, braces, bracket_spans) = scan_comments(source);
     Ok(format_with_comments(
         &program,
@@ -39,7 +39,6 @@ pub fn format_source(source: &str) -> Result<String, String> {
         braces,
         bracket_spans,
         source,
-        lowered.into_iter().collect(),
     ))
 }
 
@@ -55,7 +54,6 @@ pub fn format_program(program: &Program) -> String {
         BraceMap::new(),
         Vec::new(),
         "",
-        HashSet::new(),
     )
 }
 
@@ -66,10 +64,8 @@ fn format_with_comments(
     braces: BraceMap,
     bracket_spans: Vec<(usize, usize)>,
     source: &str,
-    lowered: HashSet<(usize, usize)>,
 ) -> String {
     let mut p = Printer::new(comments, blank_lines, braces, bracket_spans, source);
-    p.lowered = lowered;
     p.print_seq(&program.statements, 0);
     // Comments after the last statement (trailing file comments).
     p.emit_leading_comments((usize::MAX, usize::MAX), 0);
@@ -120,9 +116,6 @@ struct Printer {
     /// `(open_line, close_line)` for every bracket pair, used to bound an ignored
     /// statement's verbatim slice to its own full extent.
     bracket_spans: Vec<(usize, usize)>,
-    /// Source starts of statements the parser desugared (`tishlang_parser::parse_with_lowered`):
-    /// their AST is not the syntax as written, so they are kept verbatim like an ignored statement.
-    lowered: HashSet<(usize, usize)>,
 }
 
 /// Target line width: objects/arrays/argument lists that fit within this stay on
@@ -162,7 +155,6 @@ impl Printer {
             line_start,
             ignore_next: false,
             bracket_spans,
-            lowered: HashSet::new(),
         }
     }
 
@@ -456,10 +448,7 @@ impl Printer {
             self.emit_leading_comments(sp.start, level);
             self.vspace(sp.start.0);
             if self.ignore_next {
-                self.emit_ignored(s, i, stmts, level, true);
-            } else if !self.src.is_empty() && self.lowered.contains(&sp.start) {
-                // A desugared statement: its own comments are part of the verbatim slice.
-                self.emit_ignored(s, i, stmts, level, false);
+                self.emit_ignored(s, i, stmts, level);
             } else {
                 self.stmt(s, level);
             }
@@ -495,14 +484,7 @@ impl Printer {
     /// sibling, and the next own-line comment — so a same-line trailing comment is
     /// kept but neither the next statement's leading comments nor anything past this
     /// statement leaks in. Captured comments are skipped so they aren't re-emitted.
-    fn emit_ignored(
-        &mut self,
-        s: &Statement,
-        i: usize,
-        stmts: &[Statement],
-        level: usize,
-        stop_at_comment: bool,
-    ) {
+    fn emit_ignored(&mut self, s: &Statement, i: usize, stmts: &[Statement], level: usize) {
         let start = s.span().start;
         let mut boundary = (self.ignored_last_line(start) + 1, 1);
         if let Some(next) = stmts.get(i + 1) {
@@ -511,7 +493,7 @@ impl Printer {
         let mut j = self.ci;
         while j < self.comments.len() && self.comments[j].start < boundary {
             let c = &self.comments[j];
-            if stop_at_comment && c.start > start && c.own_line {
+            if c.start > start && c.own_line {
                 boundary = c.start;
                 break;
             }
@@ -751,15 +733,10 @@ impl Printer {
                 self.indent(level);
                 self.buf.push_str("try ");
                 self.stmt_inline_or_block(body, level);
-                if let Some(cb) = catch_body {
-                    match catch_param {
-                        Some(p) => {
-                            self.buf.push_str(" catch (");
-                            self.buf.push_str(p);
-                            self.buf.push_str(") ");
-                        }
-                        None => self.buf.push_str(" catch "),
-                    }
+                if let (Some(p), Some(cb)) = (catch_param, catch_body) {
+                    self.buf.push_str(" catch (");
+                    self.buf.push_str(p);
+                    self.buf.push_str(") ");
                     self.stmt_inline_or_block(cb, level);
                 }
                 if let Some(fb) = finally_body {
@@ -2503,20 +2480,6 @@ fn f() {
             out.contains("let a = [1,2,   3]"),
             "expected verbatim array:\n{out}"
         );
-    }
-
-    #[test]
-    fn desugared_syntax_is_kept_as_written() {
-        // The parser lowers these to other AST shapes; printing the AST would rewrite the user's
-        // code into the desugaring (`q.n = q.n + 1`, `n === null ? null : n.f()`).
-        let src = "++q.n\nn?.f()\nlet r = a?.b.c ?? 0\nlet   plain = {a:1}\n";
-        let out = format_source(src).unwrap();
-        assert!(!out.contains("__tish_"), "temps leaked:\n{out}");
-        for line in src.lines().take(3) {
-            assert!(out.contains(line), "`{line}` not kept:\n{out}");
-        }
-        assert!(out.contains("let plain = { a: 1 }"), "plain code still formatted:\n{out}");
-        assert_eq!(format_source(&out).unwrap(), out, "not idempotent:\n{out}");
     }
 
     #[test]

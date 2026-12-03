@@ -187,8 +187,6 @@ fn flatten_chain_out(v: Value) -> std::result::Result<Value, Value> {
 /// all read the memoized settlement.
 struct DeferredCellPromise {
     cell: Arc<SettleCell>,
-    /// `Promise.spawn`: a worker thread settles it. `Promise(executor)`: program code does.
-    on_own: bool,
 }
 
 impl TishPromise for DeferredCellPromise {
@@ -204,10 +202,6 @@ impl TishPromise for DeferredCellPromise {
         self.cell.peek()
     }
 
-    fn settles_on_its_own(&self) -> bool {
-        self.on_own || self.cell.peek().is_some()
-    }
-
     /// The no-thread path for `race`/`any`/`allSettled` (issue #702): the callback is
     /// stored in the cell and invoked by whichever thread settles the promise.
     #[cfg(feature = "send-values")]
@@ -221,9 +215,6 @@ pub struct ThenPromise {
     pred: Arc<dyn TishPromise>,
     on_fulfilled: Option<Value>,
     on_rejected: Option<Value>,
-    /// The settled result once the handlers have run: they run once, however many times the
-    /// promise is awaited (#789).
-    memo: Mutex<Option<std::result::Result<Value, Value>>>,
 }
 
 impl ThenPromise {
@@ -254,23 +245,13 @@ impl ThenPromise {
 
 impl TishPromise for ThenPromise {
     fn block_until_settled(&self) -> std::result::Result<Value, Value> {
-        if let Some(r) = self.memo.lock().unwrap().clone() {
-            return r;
-        }
         let r = self.pred.block_until_settled();
-        memoize(&self.memo, self.apply(r))
+        self.apply(r)
     }
 
-    /// Only reports a result whose handlers already ran: handlers are user code that can
-    /// block (a handler returning a promise is settled inline by `flatten_chain_out`), and
-    /// `race_channel`'s phase-1 walk must never block on one input.
-    fn try_settle(&self) -> Option<std::result::Result<Value, Value>> {
-        self.memo.lock().unwrap().clone()
-    }
-
-    fn settles_on_its_own(&self) -> bool {
-        self.memo.lock().unwrap().is_some() || self.pred.settles_on_its_own()
-    }
+    // NOTE: deliberately no `try_settle` — handlers are user code that can block
+    // (a handler returning a promise is settled inline by `flatten_chain_out`), and
+    // `race_channel`'s phase-1 walk must never block on one input.
 
     /// Subscribe to the predecessor instead of parking a waiter thread (issue #702).
     /// The handlers run on a TRANSIENT thread spawned only once the predecessor has
@@ -278,183 +259,10 @@ impl TishPromise for ThenPromise {
     /// blocked by user handler code.
     #[cfg(feature = "send-values")]
     fn subscribe(self: Arc<Self>, on_settled: SettleCallback) {
-        if let Some(r) = self.memo.lock().unwrap().clone() {
-            return on_settled(r);
-        }
         let this = Arc::clone(&self);
         Arc::clone(&self.pred).subscribe(Box::new(move |r| {
-            std::thread::spawn(move || {
-                let r = memoize(&this.memo, this.apply(r));
-                on_settled(r)
-            });
+            std::thread::spawn(move || on_settled(this.apply(r)));
         }));
-    }
-}
-
-/// Store `r` unless another path settled first; return the stored result either way.
-fn memoize(
-    memo: &Mutex<Option<std::result::Result<Value, Value>>>,
-    r: std::result::Result<Value, Value>,
-) -> std::result::Result<Value, Value> {
-    memo.lock().unwrap().get_or_insert(r).clone()
-}
-
-/// `.finally(onFinally)`: runs `onFinally()` (no arguments) once the predecessor settles, then
-/// settles with the predecessor's own result — unless `onFinally` throws / returns a rejected
-/// promise, which rejects instead (ECMA-262 27.2.5.3).
-pub struct FinallyPromise {
-    pred: Arc<dyn TishPromise>,
-    on_finally: Option<Value>,
-    memo: Mutex<Option<std::result::Result<Value, Value>>>,
-}
-
-impl FinallyPromise {
-    fn apply(
-        &self,
-        pred_result: std::result::Result<Value, Value>,
-    ) -> std::result::Result<Value, Value> {
-        if let Some(Value::Function(f)) = &self.on_finally {
-            if let Err(e) = flatten_chain_out(f.call(&[])) {
-                return Err(e);
-            }
-        }
-        pred_result
-    }
-}
-
-impl TishPromise for FinallyPromise {
-    fn block_until_settled(&self) -> std::result::Result<Value, Value> {
-        if let Some(r) = self.memo.lock().unwrap().clone() {
-            return r;
-        }
-        let r = self.pred.block_until_settled();
-        memoize(&self.memo, self.apply(r))
-    }
-
-    fn try_settle(&self) -> Option<std::result::Result<Value, Value>> {
-        self.memo.lock().unwrap().clone()
-    }
-
-    fn settles_on_its_own(&self) -> bool {
-        self.memo.lock().unwrap().is_some() || self.pred.settles_on_its_own()
-    }
-
-    #[cfg(feature = "send-values")]
-    fn subscribe(self: Arc<Self>, on_settled: SettleCallback) {
-        if let Some(r) = self.memo.lock().unwrap().clone() {
-            return on_settled(r);
-        }
-        let this = Arc::clone(&self);
-        Arc::clone(&self.pred).subscribe(Box::new(move |r| {
-            std::thread::spawn(move || {
-                let r = memoize(&this.memo, this.apply(r));
-                on_settled(r)
-            });
-        }));
-    }
-}
-
-/// A `.then` / `.catch` / `.finally` promise the program made but may never await. The
-/// end-of-program event loop runs its handlers once the promise it follows has settled (#789).
-trait Reaction {
-    fn done(&self) -> bool;
-    fn pred(&self) -> &Arc<dyn TishPromise>;
-    /// Run the handlers (blocks on the predecessor if it hasn't settled).
-    fn run(&self);
-}
-
-impl Reaction for ThenPromise {
-    fn done(&self) -> bool {
-        self.memo.lock().unwrap().is_some()
-    }
-    fn pred(&self) -> &Arc<dyn TishPromise> {
-        &self.pred
-    }
-    fn run(&self) {
-        let _ = self.block_until_settled();
-    }
-}
-
-impl Reaction for FinallyPromise {
-    fn done(&self) -> bool {
-        self.memo.lock().unwrap().is_some()
-    }
-    fn pred(&self) -> &Arc<dyn TishPromise> {
-        &self.pred
-    }
-    fn run(&self) {
-        let _ = self.block_until_settled();
-    }
-}
-
-thread_local! {
-    static RUNNING_REACTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static REACTIONS: std::cell::RefCell<Vec<Arc<dyn Reaction>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn register_reaction(r: Arc<dyn Reaction>) {
-    REACTIONS.with(|list| {
-        let mut list = list.borrow_mut();
-        // Long-running programs (servers, GUI hosts) never reach the end-of-program loop:
-        // forget reactions that already ran so the list stays bounded by the pending ones.
-        if list.len() >= 1024 && list.len().is_power_of_two() {
-            list.retain(|r| !r.done());
-        }
-        list.push(r);
-    });
-}
-
-/// One event-loop step over the pending reactions.
-pub(crate) enum ReactionStep {
-    /// Some handlers ran (they may have scheduled timers or further reactions).
-    Ran,
-    /// Pending reactions wait on promises that settle on their own (I/O, a worker thread).
-    Blocked,
-    /// Nothing left that can make progress.
-    Idle,
-}
-
-/// Run every reaction whose predecessor has settled, in the order the program made them.
-/// With `may_block`, when none is ready, block on the first one whose predecessor settles on its
-/// own (an I/O request, a worker thread) and run it.
-pub(crate) fn run_reactions(may_block: bool) -> ReactionStep {
-    // A handler that pumps timers itself (a blocking poll loop) must not re-enter this walk and
-    // run a reaction that is already running further up the stack.
-    struct Running;
-    impl Drop for Running {
-        fn drop(&mut self) {
-            RUNNING_REACTIONS.with(|r| r.set(false));
-        }
-    }
-    if RUNNING_REACTIONS.with(|r| r.replace(true)) {
-        return ReactionStep::Idle;
-    }
-    let _running = Running;
-    let pending: Vec<Arc<dyn Reaction>> = REACTIONS.with(|list| {
-        let mut list = list.borrow_mut();
-        list.retain(|r| !r.done());
-        list.clone()
-    });
-    // Decide readiness before running anything, like one round of JS microtasks: a handler made
-    // ready by another handler in this round runs in the next one.
-    let ready: Vec<&Arc<dyn Reaction>> = pending
-        .iter()
-        .filter(|r| r.pred().try_settle().is_some())
-        .collect();
-    for r in &ready {
-        r.run();
-    }
-    if !ready.is_empty() {
-        return ReactionStep::Ran;
-    }
-    match pending.iter().find(|r| !r.done() && r.pred().settles_on_its_own()) {
-        Some(r) if may_block => {
-            r.run();
-            ReactionStep::Ran
-        }
-        Some(_) => ReactionStep::Blocked,
-        None => ReactionStep::Idle,
     }
 }
 
@@ -734,22 +542,18 @@ pub fn promise_spawn(args: &[Value]) -> Value {
             // rather than aborting the whole process.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.call(&[])));
             worker_cell.settle(match result {
-                // An async function returns a promise (#791): settle with its result.
-                Ok(v)  => flatten_chain_out(v),
+                Ok(v)  => Ok(v),
                 Err(_) => Err(Value::String("Promise.spawn: task panicked".into())),
             });
         });
-        Value::Promise(Arc::new(DeferredCellPromise { cell, on_own: true }))
+        Value::Promise(Arc::new(DeferredCellPromise { cell }))
     }
     #[cfg(not(feature = "send-values"))]
     {
         // No threads available (wasm/wasi): run synchronously, wrap result.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.call(&[])));
         match result {
-            Ok(v)  => match flatten_chain_out(v) {
-                Ok(v) => fulfilled(v),
-                Err(e) => rejected(e),
-            },
+            Ok(v)  => fulfilled(v),
             Err(_) => rejected(Value::String("Promise.spawn: task panicked".into())),
         }
     }
@@ -824,7 +628,7 @@ pub fn promise_object() -> Value {
             // resolve/reject natives hold the only references.
             drop(guard);
             let _ = f.call(&[resolve, reject]);
-            Value::Promise(Arc::new(DeferredCellPromise { cell, on_own: false }))
+            Value::Promise(Arc::new(DeferredCellPromise { cell }))
         }
         _ => Value::Null,
     });
@@ -863,37 +667,20 @@ pub fn promise_object() -> Value {
 
 /// `.then(onFulfilled, onRejected)` for a `Value::Promise` instance (VM `GetMember`).
 pub fn promise_instance_then(p: &Arc<dyn TishPromise>, args: &[Value]) -> Value {
-    reaction(ThenPromise {
+    Value::Promise(Arc::new(ThenPromise {
         pred: Arc::clone(p),
         on_fulfilled: args.first().cloned(),
         on_rejected: args.get(1).cloned(),
-        memo: Mutex::new(None),
-    })
-}
-
-fn reaction<R: TishPromise + Reaction>(r: R) -> Value {
-    let r = Arc::new(r);
-    register_reaction(r.clone());
-    Value::Promise(r)
+    }))
 }
 
 /// `.catch(onRejected)` for a `Value::Promise` instance.
 pub fn promise_instance_catch(p: &Arc<dyn TishPromise>, args: &[Value]) -> Value {
-    reaction(ThenPromise {
+    Value::Promise(Arc::new(ThenPromise {
         pred: Arc::clone(p),
         on_fulfilled: None,
         on_rejected: args.first().cloned(),
-        memo: Mutex::new(None),
-    })
-}
-
-/// `.finally(onFinally)` for a `Value::Promise` instance.
-pub fn promise_instance_finally(p: &Arc<dyn TishPromise>, args: &[Value]) -> Value {
-    reaction(FinallyPromise {
-        pred: Arc::clone(p),
-        on_finally: args.first().cloned(),
-        memo: Mutex::new(None),
-    })
+    }))
 }
 
 /// Unwrap a settled [`Value::Promise`], or pass non-promise values through (VM `AwaitPromise` /

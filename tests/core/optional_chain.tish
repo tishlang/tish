@@ -1,0 +1,23 @@
+// #788: an optional link short-circuits the whole chain (member, index and call links) to null;
+// the arguments of a skipped call are not evaluated.
+let calls = 0
+fn side() {
+  calls = calls + 1
+  return 1
+}
+let n = null
+let o = { a: { b: 5, f: (x) => x * 2 }, g: null, arr: [10, 20] }
+console.log(n?.f())
+console.log(n?.a.b.c)
+console.log(n?.f(side()), calls)
+console.log(o?.a.b, o.a?.f(4), o.g?.h.i)
+console.log(o.a?.b ?? 7, n?.a ?? 7)
+console.log([n?.x, o?.arr[1]])
+let s = null
+console.log(s?.toUpperCase(), "ab"?.toUpperCase())
+let m = null
+console.log(m?.get("k").x)
+fn pick(v) = v?.name.first
+console.log(pick(null), pick({ name: { first: "x" } }))
+let xs = [1, 2]
+console.log(n?.concat(...xs))

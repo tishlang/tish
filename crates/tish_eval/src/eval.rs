@@ -165,9 +165,7 @@ impl Scope {
     fn assign(&mut self, name: &str, value: Value) -> Result<bool, String> {
         if let Some(existing) = self.vars.get_mut(name) {
             if self.consts.contains(name) {
-                // Node's wording (`TypeError: Assignment to constant variable.`), same as the VM (#780).
-                let _ = name;
-                return Err("Assignment to constant variable.".to_string());
+                return Err(format!("Cannot assign to const variable: {}", name));
             }
             *existing = value;
             return Ok(true);
@@ -198,19 +196,13 @@ pub struct Evaluator {
     /// `RangeError('Maximum call stack size exceeded')`, matching JS, rather than aborting the process.
     /// Defaults to [`DEFAULT_MAX_CALL_DEPTH`], overridable via `TISH_MAX_CALL_DEPTH`.
     max_call_depth: usize,
-    /// Promise reactions waiting to run, in order: `.then` on an already-settled promise queues its
-    /// handler here instead of running it inline, like a JS microtask (#791). Shared with nested
-    /// evaluators; drained after the script, around timers and while an `await` waits.
-    #[cfg(feature = "http")]
-    microtasks: Rc<RefCell<std::collections::VecDeque<Microtask>>>,
-    /// `tish run --feature …`: the capabilities this run may use (`None` = everything compiled in).
-    /// Shared with nested evaluators; checked by `tish:*` imports (#794).
+    /// `tish run --backend interp --feature …`: the capabilities this run may use (`None` = all that
+    /// are compiled in). Shared with nested evaluators; checked by `tish:*` imports (#794).
     capabilities: Rc<RefCell<Option<std::collections::HashSet<String>>>>,
+    /// Set right before evaluating the object / callee of a member read, index read or call: that
+    /// expression continues the enclosing optional chain instead of starting its own (#788).
+    spine_next: std::cell::Cell<bool>,
 }
-
-/// One queued promise reaction: the settled value, whether it fulfilled, and the reaction to run.
-#[cfg(feature = "http")]
-type Microtask = (Value, bool, crate::promise::Reaction);
 
 /// Default recursion ceiling: far deeper than any real non-pathological recursion, yet below where
 /// `stacker`'s growth would exhaust memory (the accompanying `stacker::maybe_grow` was verified safe
@@ -545,9 +537,8 @@ impl Evaluator {
             string_builder: Rc::new(StringBuilderState::default()),
             call_depth: Rc::new(std::cell::Cell::new(0)),
             max_call_depth: env_max_call_depth(),
-            #[cfg(feature = "http")]
-            microtasks: Rc::new(RefCell::new(Default::default())),
             capabilities: Rc::new(RefCell::new(None)),
+            spine_next: std::cell::Cell::new(false),
         }
     }
 
@@ -578,18 +569,10 @@ impl Evaluator {
     }
 
     pub fn eval_program(&mut self, program: &tishlang_ast::Program) -> Result<Value, String> {
-        // #791: an async function's call settles a Promise (the interpreter's Promise needs `http`).
-        #[cfg(feature = "http")]
-        let lowered = tishlang_ast::lowered_async_copy(&program.statements)
-            .map(|statements| tishlang_ast::Program { statements });
-        #[cfg(feature = "http")]
-        let program = lowered.as_ref().unwrap_or(program);
         let mut last = Value::Null;
         for stmt in &program.statements {
             last = self.eval_statement(stmt).map_err(|e| e.to_string())?;
         }
-        #[cfg(feature = "http")]
-        self.drain_microtasks().map_err(|e| e.to_string())?;
         // Flush any still-buffered string accumulator so the variable's slot is correct for any
         // post-run observation (timers, REPL, embedders reading scope state).
         self.flush_pending();
@@ -978,14 +961,7 @@ impl Evaluator {
                     Err(EvalError::Throw(v)) => Some(v.clone()),
                     Err(EvalError::Error(msg)) => {
                         let mut m = crate::value::PropMap::with_capacity(2);
-                        let name = if msg.starts_with("Invalid regular expression")
-                            || msg.starts_with("Invalid flags supplied to RegExp")
-                        {
-                            "SyntaxError"
-                        } else {
-                            "TypeError"
-                        };
-                        m.insert("name".into(), Value::String(name.into()));
+                        m.insert("name".into(), Value::String("TypeError".into()));
                         m.insert("message".into(), Value::String(msg.as_str().into()));
                         Some(Value::object(m))
                     }
@@ -1260,8 +1236,8 @@ impl Evaluator {
     }
 
     /// Load built-in module (tish:fs, tish:http, tish:process, …) or a virtual module from native crates.
-    /// Restrict this run to `caps` (`tish run --backend interp --feature …`), like the VM: globals
-    /// and `tish:*` modules of other capabilities become unavailable (#794). `full` allows all.
+    /// Restrict this run to `caps` (`tish run --backend interp --feature …`), as the VM does: the
+    /// globals and `tish:*` modules of other capabilities become unavailable (#794). `full` allows all.
     pub fn set_capabilities(&mut self, caps: std::collections::HashSet<String>) {
         let allows = |c: &str| caps.contains("full") || caps.contains(c);
         let mut hidden: Vec<&str> = Vec::new();
@@ -1754,7 +1730,22 @@ impl Evaluator {
         }
     }
 
+    /// Evaluate `e` in object / callee position of a chain link (see [`Self::spine_next`]).
+    fn eval_spine(&self, e: &Expr) -> Result<Value, EvalError> {
+        self.spine_next.set(true);
+        self.eval_expr(e)
+    }
+
     fn eval_expr(&self, expr: &Expr) -> Result<Value, EvalError> {
+        // A chain with `?.` short-circuits as a whole (#788): a `?.` link that finds `null` raises
+        // `ShortCircuit`, and the chain's root turns it into the chain's value, `null`.
+        let in_spine = self.spine_next.replace(false);
+        if !in_spine && tishlang_ast::chain_has_optional(expr) {
+            return match self.eval_spine(expr) {
+                Err(EvalError::ShortCircuit) => Ok(Value::Null),
+                r => r,
+            };
+        }
         match expr {
             Expr::Literal { value, .. } => Ok(match value {
                 Literal::Number(n) => Value::Number(*n),
@@ -1813,10 +1804,14 @@ impl Evaluator {
                 if let Expr::Member {
                     object,
                     prop: MemberProp::Name { name: method_name, .. },
+                    optional,
                     ..
                 } = callee.as_ref()
                 {
-                    let obj = self.eval_expr(object)?;
+                    let obj = self.eval_spine(object)?;
+                    if *optional && matches!(obj, Value::Null) {
+                        return Err(EvalError::ShortCircuit);
+                    }
                     let arg_vals = self.eval_call_args(args)?;
 
                     // `map.forEach(cb)` / `set.forEach(cb)`: the callback is an interpreter closure, which
@@ -2838,7 +2833,22 @@ impl Evaluator {
                                             Value::RegExp(r) => r.clone(),
                                             _ => unreachable!(),
                                         };
-                                        return self.replace_regex_with_callback(s, &re, replace);
+                                        let re_guard = re.borrow();
+                                        let replace_fn = replace.clone();
+                                        let input_str = s.as_ref();
+                                        let mut invoke = |args: &[Value]| {
+                                            self.call_func(&replace_fn, args)
+                                                .map(|v| v.to_string())
+                                                .map_err(|e: EvalError| e.to_string())
+                                        };
+                                        match crate::regex::string_replace_regex_with_fn(
+                                            input_str,
+                                            &re_guard,
+                                            &mut invoke,
+                                        ) {
+                                            Ok(v) => return Ok(v),
+                                            Err(_) => return Ok(Value::String(Arc::clone(s))),
+                                        }
                                     }
                                     return Ok(crate::regex::string_replace(s.as_ref(), search, replace));
                                 }
@@ -2869,20 +2879,22 @@ impl Evaluator {
                                 return Ok(obj.clone());
                             }
                             "replaceAll" => {
+                                // A RegExp replaces every match, whatever its flags (#795).
                                 #[cfg(feature = "regex")]
-                                if let Some(Value::RegExp(re)) = arg_vals.first() {
-                                    if !re.borrow().flags.global {
-                                        let err = crate::natives::type_error_construct(&[Value::String(
-                                            "replaceAll must be called with a global RegExp".into(),
-                                        )])
-                                        .unwrap_or(Value::Null);
-                                        return Err(EvalError::Throw(err));
-                                    }
-                                    let replace = arg_vals.get(1).cloned().unwrap_or(Value::Null);
+                                if let (Some(Value::RegExp(re)), Some(replace)) = (arg_vals.first(), arg_vals.get(1)) {
+                                    let global = re.borrow().as_global();
                                     if matches!(replace, Value::Function { .. } | Value::Native(_)) {
-                                        return self.replace_regex_with_callback(s, re, &replace);
+                                        let replace_fn = replace.clone();
+                                        let mut invoke = |args: &[Value]| {
+                                            self.call_func(&replace_fn, args)
+                                                .map(|v| v.to_string())
+                                                .map_err(|e: EvalError| e.to_string())
+                                        };
+                                        return Ok(crate::regex::string_replace_regex_with_fn(s.as_ref(), &global, &mut invoke)
+                                            .unwrap_or_else(|_| Value::String(Arc::clone(s))));
                                     }
-                                    return Ok(crate::regex::string_replace(s.as_ref(), &arg_vals[0], &replace));
+                                    let global = Value::RegExp(Rc::new(RefCell::new(global)));
+                                    return Ok(crate::regex::string_replace(s.as_ref(), &global, replace));
                                 }
                                 let search = match arg_vals.first() {
                                     Some(Value::String(ss)) => ss.to_string(),
@@ -3015,7 +3027,7 @@ impl Evaluator {
                             #[cfg(feature = "regex")]
                             "match" => {
                                 if let Some(regexp) = arg_vals.first() {
-                                    return crate::regex::string_match(s, regexp).map_err(syntax_error);
+                                    return Ok(crate::regex::string_match(s, regexp));
                                 }
                                 return Ok(Value::Null);
                             }
@@ -3036,8 +3048,7 @@ impl Evaluator {
                                         );
                                         return Ok(crate::value_convert::core_to_eval(it));
                                     }
-                                    Err(Some(msg)) => return Err(syntax_error(msg)),
-                                    Err(None) => {
+                                    Err(()) => {
                                         let err = crate::natives::type_error_construct(&[
                                             Value::String(
                                                 "String.prototype.matchAll called with a non-global RegExp argument"
@@ -3052,7 +3063,7 @@ impl Evaluator {
                             #[cfg(feature = "regex")]
                             "search" => {
                                 if let Some(regexp) = arg_vals.first() {
-                                    return crate::regex::string_search(s, regexp).map_err(syntax_error);
+                                    return Ok(crate::regex::string_search(s, regexp));
                                 }
                                 return Ok(Value::Number(-1.0));
                             }
@@ -3147,9 +3158,6 @@ impl Evaluator {
                                 let result = crate::regex::regexp_exec(&mut re.borrow_mut(), &input);
                                 return Ok(result);
                             }
-                            "toString" => {
-                                return Ok(Value::String(re.borrow().to_js_string().into()));
-                            }
                             _ => {}
                         }
                     }
@@ -3165,7 +3173,7 @@ impl Evaluator {
                     return self.call_func(&f, &arg_vals);
                 }
                 
-                let f = self.eval_expr(callee)?;
+                let f = self.eval_spine(callee)?;
                 let arg_vals = self.eval_call_args(args)?;
                 self.call_func(&f, &arg_vals)
             }
@@ -3175,9 +3183,9 @@ impl Evaluator {
                 optional,
                 ..
             } => {
-                let obj = self.eval_expr(object)?;
+                let obj = self.eval_spine(object)?;
                 if *optional && matches!(obj, Value::Null) {
-                    return Ok(Value::Null);
+                    return Err(EvalError::ShortCircuit);
                 }
                 let key = match prop {
                     MemberProp::Name { name, .. } => Arc::clone(name),
@@ -3201,9 +3209,9 @@ impl Evaluator {
                 optional,
                 ..
             } => {
-                let obj = self.eval_expr(object)?;
+                let obj = self.eval_spine(object)?;
                 if *optional && matches!(obj, Value::Null) {
-                    return Ok(Value::Null);
+                    return Err(EvalError::ShortCircuit);
                 }
                 let idx = self.eval_expr(index)?;
                 self.get_index(&obj, &idx).map_err(EvalError::Error)
@@ -3529,19 +3537,6 @@ impl Evaluator {
                             return Err(EvalError::Error("Invalid array length".to_string()));
                         }
                         arr.borrow_mut().resize(n as usize, Value::Null);
-                        Ok(val)
-                    }
-                    // `re.lastIndex = n` (ToLength): where the next g/y exec starts.
-                    #[cfg(feature = "regex")]
-                    Value::RegExp(ref re) if prop.as_ref() == "lastIndex" => {
-                        let n = match &val {
-                            Value::Number(n) => *n,
-                            Value::Bool(b) => *b as u8 as f64,
-                            Value::String(t) => t.trim().parse::<f64>().unwrap_or(0.0),
-                            _ => 0.0,
-                        };
-                        re.borrow_mut().last_index =
-                            if n.is_nan() || n <= 0.0 { 0 } else { n.floor().min(usize::MAX as f64) as usize };
                         Ok(val)
                     }
                     _ => Err(EvalError::Error(format!(
@@ -3934,9 +3929,8 @@ impl Evaluator {
             string_builder: Rc::clone(&self.string_builder),
             call_depth: Rc::clone(&self.call_depth),
             max_call_depth: self.max_call_depth,
-            #[cfg(feature = "http")]
-            microtasks: Rc::clone(&self.microtasks),
             capabilities: Rc::clone(&self.capabilities),
+            spine_next: std::cell::Cell::new(false),
         };
         match eval.eval_statement(body) {
             Ok(v) => Ok(v),
@@ -4132,11 +4126,54 @@ impl Evaluator {
             #[cfg(feature = "http")]
             Value::PromiseResolver(r) => {
                 let value = args.first().cloned().unwrap_or(Value::Null);
-                let (val, ok, reactions) = crate::promise::settle_promise(r, value, r.is_resolve)
-                    .map_err(EvalError::Error)?;
-                let mut queue = std::collections::VecDeque::new();
-                queue.push_back((val, ok, reactions));
-                self.run_reaction_queue(queue)?;
+                let (val, is_fulfilled, reactions) =
+                    crate::promise::settle_promise(r, value, r.is_resolve)
+                        .map_err(EvalError::Error)?;
+                for reaction in reactions {
+                    match reaction {
+                        crate::promise::Reaction::Then(
+                            on_fulfilled,
+                            on_rejected,
+                            ref resolve,
+                            ref reject,
+                        ) => {
+                            let handler_result = if is_fulfilled {
+                                if let Some(ref h) = on_fulfilled {
+                                    self.call_func(h, &[val.clone()])
+                                } else {
+                                    Ok(val.clone())
+                                }
+                            } else {
+                                if let Some(ref h) = on_rejected {
+                                    self.call_func(h, &[val.clone()])
+                                } else {
+                                    Err(EvalError::Throw(val.clone()))
+                                }
+                            };
+                            match handler_result {
+                                Ok(v) => {
+                                    crate::promise::settle_promise(resolve, v, true)
+                                        .map_err(EvalError::Error)?;
+                                }
+                                Err(EvalError::Throw(v)) => {
+                                    crate::promise::settle_promise(reject, v, false)
+                                        .map_err(EvalError::Error)?;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        crate::promise::Reaction::Finally(on_finally, ref resolve, ref reject) => {
+                            let _ = self.call_func(&on_finally, &[]);
+                            if is_fulfilled {
+                                crate::promise::settle_promise(resolve, val.clone(), true)
+                                    .map_err(EvalError::Error)?;
+                            } else {
+                                crate::promise::settle_promise(reject, val.clone(), false)
+                                    .map_err(EvalError::Error)?;
+                            }
+                        }
+                    }
+                }
                 Ok(Value::Null)
             }
             #[cfg(feature = "http")]
@@ -4156,12 +4193,7 @@ impl Evaluator {
                     .map(crate::value_convert::eval_to_core)
                     .collect();
                 let ca = ca.map_err(EvalError::Error)?;
-                let out = f.call(&ca);
-                // A core native signals a JS exception through the pending-throw slot.
-                if let Some(thrown) = tishlang_core::take_pending_throw() {
-                    return Err(EvalError::Throw(crate::value_convert::core_to_eval(thrown)));
-                }
-                Ok(crate::value_convert::core_to_eval(out))
+                Ok(crate::value_convert::core_to_eval(f.call(&ca)))
             }
             #[cfg(feature = "regex")]
             Value::RegExp(_) => Err(EvalError::Error("RegExp is not callable".to_string())),
@@ -4210,9 +4242,8 @@ impl Evaluator {
             string_builder: Rc::clone(&self.string_builder),
                     call_depth: Rc::clone(&self.call_depth),
                     max_call_depth: self.max_call_depth,
-                    #[cfg(feature = "http")]
-                    microtasks: Rc::clone(&self.microtasks),
                     capabilities: Rc::clone(&self.capabilities),
+                    spine_next: std::cell::Cell::new(false),
                 };
                 {
                     let mut s = scope.borrow_mut();
@@ -4307,6 +4338,8 @@ impl Evaluator {
                     Err(EvalError::Continue) => {
                         Err(EvalError::Error("continue outside loop".to_string()))
                     }
+                    // Caught at the root of its chain, which is always inside this body.
+                    Err(EvalError::ShortCircuit) => Ok(Value::Null),
                 }
             }
             _ => Err(EvalError::Throw(
@@ -4326,136 +4359,6 @@ impl Evaluator {
                     )])
                     .unwrap_or(Value::Null),
                 )),
-        }
-    }
-
-    /// Run promise reactions breadth-first, like JS microtasks: every reaction to one settlement
-    /// runs before the reactions to the promises those handlers settle (#789).
-    #[cfg(feature = "http")]
-    fn run_reaction_queue(
-        &self,
-        mut queue: std::collections::VecDeque<(Value, bool, Vec<crate::promise::Reaction>)>,
-    ) -> Result<(), EvalError> {
-        let settle = |r: &crate::promise::PromiseResolver, v: Value, ok: bool| {
-            crate::promise::settle_promise(r, v, ok).map_err(EvalError::Error)
-        };
-        while let Some((val, is_fulfilled, reactions)) = queue.pop_front() {
-            for reaction in reactions {
-                match reaction {
-                    crate::promise::Reaction::Then(on_fulfilled, on_rejected, resolve, reject) => {
-                        let handler_result = if is_fulfilled {
-                            match on_fulfilled {
-                                Some(ref h) => self.call_func(h, &[val.clone()]),
-                                None => Ok(val.clone()),
-                            }
-                        } else {
-                            match on_rejected {
-                                Some(ref h) => self.call_func(h, &[val.clone()]),
-                                None => Err(EvalError::Throw(val.clone())),
-                            }
-                        };
-                        match handler_result {
-                            Ok(v) => queue.push_back(self.adopt(&resolve, &reject, v)?),
-                            Err(EvalError::Throw(v)) => queue.push_back(settle(&reject, v, false)?),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    crate::promise::Reaction::Finally(on_finally, resolve, reject) => {
-                        if let Err(e) = self.call_func(&on_finally, &[]) {
-                            match e {
-                                EvalError::Throw(v) => queue.push_back(settle(&reject, v, false)?),
-                                other => return Err(other),
-                            }
-                        } else if is_fulfilled {
-                            queue.push_back(settle(&resolve, val.clone(), true)?);
-                        } else {
-                            queue.push_back(settle(&reject, val.clone(), false)?);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Settle a reaction's promise with a handler's return value, adopting a returned promise (so
-    /// `p.then(() => asyncFn())` settles with `asyncFn`'s result, not the promise object).
-    #[cfg(feature = "http")]
-    fn adopt(
-        &self,
-        resolve: &crate::promise::PromiseResolver,
-        reject: &crate::promise::PromiseResolver,
-        v: Value,
-    ) -> Result<(Value, bool, Vec<crate::promise::Reaction>), EvalError> {
-        if let Value::Promise(p) = &v {
-            match self.await_eval_promise(p) {
-                Ok(x) => return crate::promise::settle_promise(resolve, x, true).map_err(EvalError::Error),
-                Err(EvalError::Throw(x)) => {
-                    return crate::promise::settle_promise(reject, x, false).map_err(EvalError::Error)
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        crate::promise::settle_promise(resolve, v, true).map_err(EvalError::Error)
-    }
-
-    /// Run every queued promise reaction, including the ones they queue.
-    #[cfg(feature = "http")]
-    pub fn drain_microtasks(&self) -> Result<(), EvalError> {
-        loop {
-            let batch: std::collections::VecDeque<_> = self.microtasks.borrow_mut().drain(..).collect();
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let queue = batch
-                .into_iter()
-                .map(|(v, ok, r)| (v, ok, vec![r]))
-                .collect();
-            self.run_reaction_queue(queue)?;
-        }
-    }
-
-    /// Wait for an interpreter promise: run queued reactions and due timers until it settles (its
-    /// resolver may be called by either), then read its result.
-    #[cfg(feature = "http")]
-    fn await_eval_promise(&self, p: &crate::promise::PromiseRef) -> Result<Value, EvalError> {
-        let pending = |p: &crate::promise::PromiseRef| {
-            matches!(&*p.state.borrow(), crate::promise::PromiseState::Pending { .. })
-        };
-        while pending(p) {
-            self.drain_microtasks()?;
-            if !pending(p) {
-                break;
-            }
-            #[cfg(feature = "timers")]
-            {
-                if !crate::timers::has_pending_timers() {
-                    break;
-                }
-                let due = crate::timers::take_due_timers();
-                if due.is_empty() {
-                    if let Some(at) = crate::timers::next_due_instant() {
-                        let now = std::time::Instant::now();
-                        if at > now {
-                            std::thread::sleep(at - now);
-                        }
-                    }
-                    continue;
-                }
-                for (id, callback, args, interval_ms) in due {
-                    self.call_func(&callback, &args)?;
-                    if interval_ms > 0 {
-                        crate::timers::re_register_interval(id, callback, args, interval_ms);
-                    }
-                }
-            }
-            #[cfg(not(feature = "timers"))]
-            break;
-        }
-        match crate::promise::block_until_settled(p) {
-            crate::promise::PromiseAwaitResult::Fulfilled(v) => Ok(v),
-            crate::promise::PromiseAwaitResult::Rejected(v) => Err(EvalError::Throw(v)),
-            crate::promise::PromiseAwaitResult::Error(e) => Err(EvalError::Error(e)),
         }
     }
 
@@ -4487,27 +4390,37 @@ impl Evaluator {
     ) -> Result<Value, EvalError> {
         let (promise, resolve_val, reject_val) = crate::promise::create_promise();
         let (resolve, reject) = crate::promise::extract_resolvers(&resolve_val, &reject_val);
-        let reaction = match on_finally {
-            Some(f) => crate::promise::Reaction::Finally(f, resolve, reject),
-            None => crate::promise::Reaction::Then(None, None, resolve, reject),
-        };
-        self.react(promise_ref, reaction);
-        Ok(promise)
-    }
-
-    /// Attach `reaction` to a promise: queued as a microtask when it has already settled (handlers
-    /// never run inline, as in JS), otherwise run when it settles.
-    #[cfg(feature = "http")]
-    fn react(&self, promise_ref: &crate::promise::PromiseRef, reaction: crate::promise::Reaction) {
-        let settled = match &*promise_ref.state.borrow() {
-            crate::promise::PromiseState::Fulfilled(v) => Some((v.clone(), true)),
-            crate::promise::PromiseState::Rejected(v) => Some((v.clone(), false)),
-            crate::promise::PromiseState::Pending { .. } => None,
-        };
-        match settled {
-            Some((v, ok)) => self.microtasks.borrow_mut().push_back((v, ok, reaction)),
-            None => crate::promise::add_reaction(&promise_ref.state, reaction),
+        let state = &promise_ref.state;
+        {
+            let s = state.borrow();
+            match &*s {
+                crate::promise::PromiseState::Fulfilled(v) => {
+                    let v = v.clone();
+                    drop(s);
+                    if let Some(ref f) = on_finally {
+                        let _ = self.call_func(f, &[]);
+                    }
+                    crate::promise::settle_promise(&resolve, v, true).map_err(EvalError::Error)?;
+                }
+                crate::promise::PromiseState::Rejected(v) => {
+                    let v = v.clone();
+                    drop(s);
+                    if let Some(ref f) = on_finally {
+                        let _ = self.call_func(f, &[]);
+                    }
+                    crate::promise::settle_promise(&reject, v, false).map_err(EvalError::Error)?;
+                }
+                crate::promise::PromiseState::Pending { .. } => {
+                    let reaction = if let Some(ref f) = on_finally {
+                        crate::promise::Reaction::Finally(f.clone(), resolve, reject)
+                    } else {
+                        crate::promise::Reaction::Then(None, None, resolve, reject)
+                    };
+                    crate::promise::add_reaction(state, reaction);
+                }
+            }
         }
+        Ok(promise)
     }
 
     #[cfg(feature = "http")]
@@ -4519,10 +4432,63 @@ impl Evaluator {
     ) -> Result<Value, EvalError> {
         let (promise, resolve_val, reject_val) = crate::promise::create_promise();
         let (resolve, reject) = crate::promise::extract_resolvers(&resolve_val, &reject_val);
-        self.react(
-            promise_ref,
-            crate::promise::Reaction::Then(on_fulfilled, on_rejected, resolve, reject),
-        );
+        let state = &promise_ref.state;
+        {
+            let s = state.borrow();
+            match &*s {
+                crate::promise::PromiseState::Fulfilled(v) => {
+                    let v = v.clone();
+                    drop(s);
+                    let result = if let Some(ref h) = on_fulfilled {
+                        self.call_func(h, &[v])
+                    } else {
+                        Ok(v)
+                    };
+                    match result {
+                        Ok(val) => {
+                            crate::promise::settle_promise(&resolve, val, true)
+                                .map_err(EvalError::Error)?;
+                        }
+                        Err(EvalError::Throw(val)) => {
+                            crate::promise::settle_promise(&reject, val, false)
+                                .map_err(EvalError::Error)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                crate::promise::PromiseState::Rejected(v) => {
+                    let v = v.clone();
+                    drop(s);
+                    let result = if let Some(ref h) = on_rejected {
+                        self.call_func(h, &[v.clone()])
+                    } else {
+                        Err(EvalError::Throw(v))
+                    };
+                    match result {
+                        Ok(val) => {
+                            crate::promise::settle_promise(&resolve, val, true)
+                                .map_err(EvalError::Error)?;
+                        }
+                        Err(EvalError::Throw(val)) => {
+                            crate::promise::settle_promise(&reject, val, false)
+                                .map_err(EvalError::Error)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                crate::promise::PromiseState::Pending { .. } => {
+                    crate::promise::add_reaction(
+                        state,
+                        crate::promise::Reaction::Then(
+                            on_fulfilled,
+                            on_rejected,
+                            resolve.clone(),
+                            reject.clone(),
+                        ),
+                    );
+                }
+            }
+        }
         Ok(promise)
     }
 
@@ -4584,10 +4550,7 @@ impl Evaluator {
                 continue;
             }
             for (id, callback, args, interval_ms) in due {
-                let ran = self.call_func(&callback, &args).map(|_| ());
-                #[cfg(feature = "http")]
-                let ran = ran.and_then(|_| self.drain_microtasks());
-                ran.map_err(|e| match e {
+                self.call_func(&callback, &args).map_err(|e| match e {
                     EvalError::Error(s) => s,
                     EvalError::Throw(v) => v.to_string(),
                     _ => "timer callback error".to_string(),
@@ -4945,10 +4908,8 @@ impl Evaluator {
             Value::RegExp(re) => {
                 let re = re.borrow();
                 match key {
-                    "source" => Ok(Value::String(re.display_source().into())),
+                    "source" => Ok(Value::String(re.source.clone().into())),
                     "flags" => Ok(Value::String(re.flags_string().into())),
-                    "hasIndices" => Ok(Value::Bool(re.flags.has_indices)),
-                    "unicodeSets" => Ok(Value::Bool(re.flags.unicode_sets)),
                     "lastIndex" => Ok(Value::Number(re.last_index as f64)),
                     "global" => Ok(Value::Bool(re.flags.global)),
                     "ignoreCase" => Ok(Value::Bool(re.flags.ignore_case)),
@@ -5238,36 +5199,6 @@ impl Evaluator {
         }
     }
 
-    /// `str.replace(re, fn)` / `str.replaceAll(re, fn)`. Runs on a clone of the RegExp so the
-    /// callback may use the same regex, then writes `lastIndex` back (0 for global, per spec).
-    #[cfg(feature = "regex")]
-    fn replace_regex_with_callback(
-        &self,
-        s: &Arc<str>,
-        re: &Rc<RefCell<crate::regex::TishRegExp>>,
-        replace_fn: &Value,
-    ) -> Result<Value, EvalError> {
-        let mut work = re.borrow().clone();
-        let mut thrown: Option<EvalError> = None;
-        let result = {
-            let mut invoke = |args: &[Value]| match self.call_func(replace_fn, args) {
-                Ok(v) => Ok(v.to_string()),
-                Err(e) => {
-                    let msg = e.to_string();
-                    thrown = Some(e);
-                    Err(msg)
-                }
-            };
-            crate::regex::string_replace_regex_with_fn(s.as_ref(), &mut work, &mut invoke)
-        };
-        re.borrow_mut().last_index = work.last_index;
-        match (result, thrown) {
-            (_, Some(e)) => Err(e),
-            (Ok(v), None) => Ok(v),
-            (Err(msg), None) => Err(EvalError::Error(msg)),
-        }
-    }
-
     #[cfg(feature = "regex")]
     fn regexp_constructor_native(args: &[Value]) -> Result<Value, String> {
         crate::regex::regexp_constructor(args)
@@ -5276,10 +5207,6 @@ impl Evaluator {
     #[cfg(feature = "http")]
     fn promise_resolve(args: &[Value]) -> Result<Value, String> {
         let x = args.first().cloned().unwrap_or(Value::Null);
-        // `Promise.resolve(promise)` returns that promise, as in JS.
-        if matches!(x, Value::Promise(_) | Value::CorePromise(_)) {
-            return Ok(x);
-        }
         let (promise, resolve_val, reject_val) = crate::promise::create_promise();
         let (resolve, _) = crate::promise::extract_resolvers(&resolve_val, &reject_val);
         crate::promise::settle_promise(&resolve, x, true)?;
@@ -5600,15 +5527,20 @@ impl Evaluator {
     fn eval_await(&self, operand: &Expr) -> Result<Value, EvalError> {
         let val = self.eval_expr(operand)?;
         if let Value::Promise(ref p) = val {
-            self.await_eval_promise(p)
+            match crate::promise::block_until_settled(p) {
+                crate::promise::PromiseAwaitResult::Fulfilled(v) => Ok(v),
+                crate::promise::PromiseAwaitResult::Rejected(v) => Err(EvalError::Throw(v)),
+                crate::promise::PromiseAwaitResult::Error(e) => Err(EvalError::Error(e)),
+            }
         } else if let Value::CorePromise(ref p) = val {
             match p.block_until_settled() {
                 Ok(v) => Ok(crate::value_convert::core_to_eval(v)),
                 Err(v) => Err(EvalError::Throw(crate::value_convert::core_to_eval(v))),
             }
         } else {
-            // `await` on a plain value yields it, as in JS.
-            Ok(val)
+            Err(EvalError::Error(
+                "await requires a Promise (use await fetch(...), await reader.read(), etc.)".into(),
+            ))
         }
     }
 
@@ -5623,20 +5555,20 @@ impl Evaluator {
 /// Cooperative timeout poll for loop back-edges (`tish test --timeout`). Disarmed on every
 /// other path, where it costs one relaxed atomic load.
 #[inline]
-fn deadline_check() -> Result<(), EvalError> {
-    if tishlang_core::execution_deadline_exceeded() {
-        return Err(EvalError::Error(tishlang_core::DEADLINE_ERROR.to_string()));
-    }
-    Ok(())
-}
-
-/// `process.args` (`process.argv.slice(2)`) as interpreter values. #778
+/// `process.args`: the user's arguments only, on every backend (#778).
 #[cfg(feature = "process")]
 fn eval_process_args() -> Vec<Value> {
     tishlang_core::process_args()
         .into_iter()
         .map(|s| Value::String(s.into()))
         .collect()
+}
+
+fn deadline_check() -> Result<(), EvalError> {
+    if tishlang_core::execution_deadline_exceeded() {
+        return Err(EvalError::Error(tishlang_core::DEADLINE_ERROR.to_string()));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -5646,6 +5578,9 @@ enum EvalError {
     Continue,
     Throw(Value),
     Error(String),
+    /// A `?.` link found `null`: unwinds to the root of its optional chain, whose value is `null`
+    /// (#788). Never escapes `eval_expr`.
+    ShortCircuit,
 }
 
 impl std::fmt::Display for EvalError {
@@ -5656,19 +5591,12 @@ impl std::fmt::Display for EvalError {
             EvalError::Continue => write!(f, "continue"),
             EvalError::Throw(v) => write!(f, "{}", v),
             EvalError::Error(s) => write!(f, "{}", s),
+            EvalError::ShortCircuit => write!(f, "optional chain"),
         }
     }
 }
 
 impl std::error::Error for EvalError {}
-
-/// An invalid-regex message as a thrown `SyntaxError` (node: `new RegExp("(")` throws SyntaxError).
-#[cfg(feature = "regex")]
-fn syntax_error(msg: String) -> EvalError {
-    EvalError::Throw(
-        crate::natives::syntax_error_construct(&[Value::String(msg.into())]).unwrap_or(Value::Null),
-    )
-}
 
 #[cfg(test)]
 mod recursion_limit_tests_381 {

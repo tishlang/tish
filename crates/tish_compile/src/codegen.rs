@@ -515,10 +515,7 @@ pub fn compile_project_full_emit(
             },
         )?;
     let mut all_features: Vec<String> = features.to_vec();
-    for f in resolve::extract_native_import_features(&merged.program)
-        .into_iter()
-        .chain(resolve::extract_implied_features(&merged.program))
-    {
+    for f in resolve::extract_native_import_features(&merged.program) {
         if !all_features.contains(&f) {
             all_features.push(f);
         }
@@ -744,17 +741,13 @@ pub fn compile_with_native_modules_emit_exports(
             || m.crate_name == "tish_ios"
             || m.crate_name == "tishlang_ios"
     });
-    // #791: an async function's call settles a Promise, when the build links one.
-    let lowered = if g.links_send_values() {
-        tishlang_ast::lowered_async_copy(&program.statements).map(|statements| Program { statements })
-    } else {
-        None
-    };
-    let program = lowered.unwrap_or(program);
-    // #780: a write to a `const` throws a TypeError (a Rust `let` would not compile).
-    let program = tishlang_ast::lowered_const_copy(&program.statements)
-        .map(|statements| Program { statements })
-        .unwrap_or(program);
+    // #780: a write to a `const` is a Tish compile error (a Rust `let` would fail in rustc, E0594).
+    if let Some(c) = tishlang_ast::find_const_assignment(&program.statements) {
+        return Err(CompileError {
+            message: c.to_string(),
+            span: Some(c.span),
+        });
+    }
     g.emit_program(&program)?;
     g.emit_gba_key_table();
     Ok(g.output)
@@ -979,6 +972,13 @@ pub(crate) struct Codegen {
     output: String,
     indent: usize,
     loop_label_index: usize,
+    /// Optional chains (#788): the link nodes (by address) of the chains being emitted, so a link
+    /// in object / callee position continues its chain instead of starting a new one…
+    oc_chain_nodes: std::collections::HashSet<usize>,
+    /// …and the Rust block label of each chain being emitted, innermost last. A `?.` link that
+    /// finds `null` breaks out of its chain's labeled block with `Value::Null`.
+    oc_labels: Vec<String>,
+    oc_label_index: usize,
     is_async: bool,
     /// Requested features (http, process, fs, regex, polars). When non-empty, used instead of #[cfg].
     features: std::collections::HashSet<String>,
@@ -1374,6 +1374,9 @@ impl Codegen {
             output: String::new(),
             indent: 0,
             loop_label_index: 0,
+            oc_chain_nodes: std::collections::HashSet::new(),
+            oc_labels: Vec::new(),
+            oc_label_index: 0,
             is_async: false,
             string_charset: String::new(),
             features,
@@ -4038,10 +4041,11 @@ impl Codegen {
             self.async_context_stack.pop();
         }
 
-        // Run the event loop to completion before exiting, as JS does after top-level code:
-        // settled `.then` handlers and pending timers, sleeping until the next one is due (#789).
-        if self.has_feature("timers") || self.has_feature("http") {
-            self.writeln("tishlang_runtime::run_event_loop();");
+        // Run pending timers to completion before exiting, sleeping until the next one is due, as
+        // the interpreter and VM do (#789). Draining only the timers already due dropped a
+        // `setTimeout(cb, 10)` scheduled near the end of the program.
+        if self.has_feature("timers") {
+            self.writeln("tishlang_runtime::run_pending_timers();");
         }
 
         // RustLib: hand the entry module's exported bindings to the thread-local table before
@@ -8708,7 +8712,55 @@ impl Codegen {
         Ok(())
     }
 
+    /// Whether `expr` is the root of a chain with `?.` that is not being emitted yet (#788).
+    fn is_new_optional_chain(&self, expr: &Expr) -> bool {
+        !self.oc_chain_nodes.contains(&(expr as *const Expr as usize))
+            && tishlang_ast::chain_has_optional(expr)
+    }
+
+    /// Emit the root of a chain with `?.` (#788) as a labeled block: a `?.` link that finds `null`
+    /// breaks out of it with `Value::Null`, so nothing after that link runs.
+    fn emit_optional_chain(&mut self, expr: &Expr) -> Result<String, CompileError> {
+        let label = format!("'__oc{}", self.oc_label_index);
+        self.oc_label_index += 1;
+        let mut links = Vec::new();
+        let mut cur = expr;
+        loop {
+            links.push(cur as *const Expr as usize);
+            cur = match cur {
+                Expr::Member { object, .. } | Expr::Index { object, .. } => object,
+                Expr::Call { callee, .. } => callee,
+                _ => break,
+            };
+        }
+        let added: Vec<usize> = links
+            .into_iter()
+            .filter(|p| self.oc_chain_nodes.insert(*p))
+            .collect();
+        self.oc_labels.push(label.clone());
+        let code = self.emit_expr(expr);
+        self.oc_labels.pop();
+        for p in added {
+            self.oc_chain_nodes.remove(&p);
+        }
+        Ok(format!("({}: {{ {} }})", label, code?))
+    }
+
+    /// The object of a `?.` link: leave the chain with `Value::Null` when it is null (#788).
+    fn optional_link_object(&self, obj: &str) -> String {
+        match self.oc_labels.last() {
+            Some(label) => format!(
+                "{{ let __oc = ({}).clone(); if matches!(__oc, Value::Null) {{ break {} Value::Null; }} __oc }}",
+                obj, label
+            ),
+            None => obj.to_string(),
+        }
+    }
+
     fn emit_expr(&mut self, expr: &Expr) -> Result<String, CompileError> {
+        if self.is_new_optional_chain(expr) {
+            return self.emit_optional_chain(expr);
+        }
         // Local CSE: a subexpression registered by `emit_expr_stmt_with_cse` lowers to its
         // precomputed temp instead of being re-emitted (re-fetched/re-cloned). The temp is a
         // `Value`, so hand back a (cheap, Rc-bumping) clone for universal by-value safety.
@@ -8861,6 +8913,7 @@ impl Codegen {
                 if let Expr::Member {
                     object,
                     prop: MemberProp::Name { name: method_name, .. },
+                    optional: callee_optional,
                     ..
                 } = callee.as_ref()
                 {
@@ -9268,6 +9321,12 @@ impl Codegen {
                     }
 
                     let obj_expr = self.emit_expr(object)?;
+                    // `obj?.m(…)`: a null receiver ends the whole chain before the arguments run.
+                    let obj_expr = if *callee_optional {
+                        self.optional_link_object(&obj_expr)
+                    } else {
+                        obj_expr
+                    };
                     let arg_exprs: Result<Vec<_>, _> =
                         args.iter().map(|a| self.emit_call_arg(a)).collect();
                     let arg_exprs = arg_exprs?;
@@ -10184,9 +10243,9 @@ impl Codegen {
                 };
                 if *optional {
                     format!(
-                        "{{ let o = {}.clone(); if matches!(o, Value::Null) {{ Value::Null }} else {{ \
-                         tishlang_runtime::get_prop(&o, {}) }} }}",
-                        obj, key
+                        "{{ let o = {}; tishlang_runtime::get_prop(&o, {}) }}",
+                        self.optional_link_object(&obj),
+                        key
                     )
                 } else if ic_eligible && self.emit_mode != crate::NativeEmitMode::Gba {
                     // Per-site inline cache: a block-scoped `static` cell unique to this member-read
@@ -26976,6 +27035,9 @@ impl Codegen {
     }
 
     fn emit_typed_expr(&mut self, expr: &Expr) -> Result<(String, RustType), CompileError> {
+        if self.is_new_optional_chain(expr) {
+            return Ok((self.emit_optional_chain(expr)?, RustType::Value));
+        }
         match expr {
             // ── literals ─────────────────────────────────────────────────────────
             Expr::Literal { value, .. } => match value {

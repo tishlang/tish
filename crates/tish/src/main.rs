@@ -488,7 +488,7 @@ fn run_program(
         vm.register_native_module(spec, exports);
     }
     let value = vm.run_with_options(&chunk, false)?;
-    vm.run_event_loop();
+    vm.run_pending_timers();
     if !matches!(value, tishlang_core::Value::Null) {
         println!(
             "{}",
