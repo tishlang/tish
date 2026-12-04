@@ -2407,7 +2407,11 @@ pub fn merge_modules(mut modules: Vec<ResolvedModule>) -> Result<MergedProgram, 
                             }
                             ImportSpecifier::Namespace { name, name_span } => {
                                 let mut props = Vec::new();
-                                for (k, v) in dep_exports {
+                                // Sorted, like a JS module namespace object: `dep_exports` is a
+                                // HashMap, whose order changes every compile (#807).
+                                let mut exports: Vec<_> = dep_exports.iter().collect();
+                                exports.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                                for (k, v) in exports {
                                     props.push(tishlang_ast::ObjectProp::KeyValue(
                                         Arc::from(k.clone()),
                                         Expr::Ident {

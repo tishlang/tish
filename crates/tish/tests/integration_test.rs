@@ -594,7 +594,8 @@ fn test_import_alias() {
     if !path.exists() {
         return;
     }
-    let expected = "42\nhi there\n42\n1.0\n";
+    // Last line: namespace keys are sorted, so every build prints the same order (#807).
+    let expected = "42\nhi there\n42\n1.0\nVERSION,greet,ssrH\n";
     for backend_args in [vec!["run"], vec!["run", "--backend", "vm"]] {
         let mut args = backend_args.clone();
         args.push(path.to_string_lossy().to_string().leak());

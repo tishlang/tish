@@ -13,6 +13,12 @@ fn build_and_locate_fixture() -> PathBuf {
         "{}/tests/fixtures/testmod_v2/Cargo.toml",
         env!("CARGO_MANIFEST_DIR")
     );
+    // #804: every test (its own process under nextest) rebuilds this one fixture. Serialise the
+    // builds, and load a per-process copy so a concurrent rebuild can't replace the file mid-dlopen.
+    let target = format!("{}/tests/fixtures/testmod_v2/target", env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(&target).expect("create fixture target dir");
+    let lock = std::fs::File::create(format!("{target}/.test-build.lock")).expect("lock file");
+    lock.lock().expect("lock fixture build");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let status = Command::new(cargo)
         .args(["build", "--release", "--manifest-path", &manifest])
@@ -24,7 +30,7 @@ fn build_and_locate_fixture() -> PathBuf {
         "{}/tests/fixtures/testmod_v2/target/release",
         env!("CARGO_MANIFEST_DIR")
     );
-    std::fs::read_dir(&dir)
+    let built = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("read {dir}: {e}"))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .find(|p| {
@@ -35,7 +41,18 @@ fn build_and_locate_fixture() -> PathBuf {
                     Some("dylib") | Some("so") | Some("dll")
                 )
         })
-        .expect("built v2 cdylib artifact")
+        .expect("built v2 cdylib artifact");
+    let copy_dir = format!("{target}/loaded");
+    std::fs::create_dir_all(&copy_dir).expect("create copy dir");
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let copy = PathBuf::from(copy_dir).join(format!(
+        "{}-{n}-{}",
+        std::process::id(),
+        built.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::copy(&built, &copy).expect("copy fixture cdylib");
+    copy
 }
 
 fn export(name: &str) -> tishlang_core::NativeFn {
