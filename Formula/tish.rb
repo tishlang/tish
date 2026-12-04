@@ -4,23 +4,23 @@
 class Tish < Formula
   desc "Tish - minimal TS/JS-compatible language. Run, REPL, compile to native."
   homepage "https://github.com/tishlang/tish"
-  version "4.2.7"
+  version "4.3.0"
   license "MIT"
 
   depends_on "tish-bindgen"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/tishlang/tish/releases/download/v4.2.7/tish-darwin-arm64"
-      sha256 "80c676d4d754d926eb3a772c2607094740abe84e8bd6156edf0b926c92bc0f72"
+      url "https://github.com/tishlang/tish/releases/download/v4.3.0/tish-darwin-arm64"
+      sha256 "0aaf6a77e628efee866ca6955b41f625f1d45f898876efc00f91248388e268ff"
 
       def install
         bin.install "tish-darwin-arm64" => "tish"
       end
     end
     if Hardware::CPU.intel?
-      url "https://github.com/tishlang/tish/releases/download/v4.2.7/tish-darwin-x64"
-      sha256 "0033c53293625b42f83714a088a4dbfa302538c07eb65149707a6f2f5cf0ebe5"
+      url "https://github.com/tishlang/tish/releases/download/v4.3.0/tish-darwin-x64"
+      sha256 "4b99ea12eb455818a2298c13d45fde5e168f89990ff33598dcd6baa4543b85da"
 
       def install
         bin.install "tish-darwin-x64" => "tish"
@@ -30,16 +30,16 @@ class Tish < Formula
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/tishlang/tish/releases/download/v4.2.7/tish-linux-arm64"
-      sha256 "24e738f2d13dd17deb4f8b52ac91ca412cb549da68070c1c24a1af1580ae7666"
+      url "https://github.com/tishlang/tish/releases/download/v4.3.0/tish-linux-arm64"
+      sha256 "df0dcf0d60fd809c4f89cff56221b8f242a677bad927f2e4b64d5d41b8d3d542"
 
       def install
         bin.install "tish-linux-arm64" => "tish"
       end
     end
     if Hardware::CPU.intel?
-      url "https://github.com/tishlang/tish/releases/download/v4.2.7/tish-linux-x64"
-      sha256 "89915823ea85fe23c849750e133d5caaef52668813f593cab666380afbc07991"
+      url "https://github.com/tishlang/tish/releases/download/v4.3.0/tish-linux-x64"
+      sha256 "a455a32d7c7d677ad8e5e82bdd03d43750cada988bcce18c263c784dcf7550f8"
 
       def install
         bin.install "tish-linux-x64" => "tish"
