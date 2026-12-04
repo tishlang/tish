@@ -855,7 +855,10 @@ pub fn field_ident(tish_name: &str) -> String {
         | "where" | "loop" | "yield" | "async" | "await" | "dyn" | "impl" | "trait" | "in"
         | "as" | "box" | "const" | "extern" | "let" | "mut" | "pub" | "static"
         | "unsafe" | "abstract" | "become" | "do" | "final" | "macro" | "override" | "priv"
-        | "typeof" | "unsized" | "virtual" => format!("r#{}", tish_name),
+        | "typeof" | "unsized" | "virtual"
+        // Keys like `{ for: 1 }` parse since #781.
+        | "for" | "if" | "else" | "while" | "break" | "continue" | "return" | "true" | "false"
+        | "enum" | "struct" | "try" | "gen" => format!("r#{}", tish_name),
         _ => tish_name.to_string(),
     }
 }

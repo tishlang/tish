@@ -379,6 +379,7 @@ fn get_builtin_export(enabled: &HashSet<String>, spec: &str, export_name: &str) 
                     .map(|s| Value::String(s.into()))
                     .collect(),
             ))),
+            "args" => Some(process_args_value()),
             "env" => Some(value_object_from_map(
                 std::env::vars()
                     .map(|(k, v)| (Arc::from(k.as_str()), Value::String(v.into())))
@@ -421,6 +422,7 @@ fn get_builtin_export(enabled: &HashSet<String>, spec: &str, export_name: &str) 
                             .collect(),
                     )),
                 );
+                m.insert("args".into(), process_args_value());
                 m.insert(
                     "env".into(),
                     value_object_from_map(
@@ -550,6 +552,13 @@ fn vm_log_err(s: &str) {
 
 /// Initialize default globals (console, Math, JSON, etc.)
 #[allow(unused_variables)]
+/// `process.args` (#778): the user's arguments only.
+#[cfg(feature = "process")]
+fn process_args_value() -> Value {
+    let args = tishlang_core::process_args();
+    Value::Array(VmRef::new(args.into_iter().map(|s| Value::String(s.into())).collect()))
+}
+
 fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     let mut g = ObjectMap::default();
 
@@ -557,6 +566,9 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     console.insert(
         "debug".into(),
         Value::native(|args: &[Value]| {
+            if !tishlang_core::console_level_enabled(0) {
+                return Value::Null;
+            }
             let s =
                 tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
             vm_log(&s);
@@ -566,6 +578,9 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     console.insert(
         "log".into(),
         Value::native(|args: &[Value]| {
+            if !tishlang_core::console_level_enabled(2) {
+                return Value::Null;
+            }
             let s =
                 tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
             vm_log(&s);
@@ -575,6 +590,9 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     console.insert(
         "info".into(),
         Value::native(|args: &[Value]| {
+            if !tishlang_core::console_level_enabled(1) {
+                return Value::Null;
+            }
             let s =
                 tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
             vm_log(&s);
@@ -584,6 +602,9 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
     console.insert(
         "warn".into(),
         Value::native(|args: &[Value]| {
+            if !tishlang_core::console_level_enabled(3) {
+                return Value::Null;
+            }
             let s =
                 tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors());
             vm_log_err(&s);
@@ -1072,6 +1093,7 @@ fn init_globals(enabled: &HashSet<String>) -> ObjectMap {
                     .collect(),
             )),
         );
+        process_obj.insert("args".into(), process_args_value());
         process_obj.insert(
             "env".into(),
             value_object_from_map(
@@ -1906,6 +1928,11 @@ impl Vm {
             crate::jit::reset_callees();
         }
         let result = self.run_chunk(chunk, &chunk.nested, &[], repl_mode);
+        // Keep running until no timers are left, like the interpreter and Node (#789).
+        #[cfg(feature = "timers")]
+        if result.is_ok() && !repl_mode && cap_allows(self.capabilities.as_ref(), "timers") {
+            tishlang_runtime::run_pending_timers();
+        }
         // A throw that escaped every `catch` reaches here as the pending-throw sentinel; turn the
         // parked value into the conventional uncaught-error message (issue #60).
         if let Err(e) = &result {

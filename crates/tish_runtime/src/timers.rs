@@ -43,6 +43,9 @@ struct TimerEntry {
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<u64, TimerEntry>> = RefCell::new(HashMap::new());
+    /// Intervals taken out of the registry to run their callback; a clear during the callback
+    /// removes the id here so the interval isn't put back (#789).
+    static FIRING: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
 }
 
 fn extract_num(v: Option<&Value>) -> u64 {
@@ -65,6 +68,19 @@ pub fn sleep_with_drain(ms: u64) {
 #[inline]
 pub fn drain_timers() {
     run_due_timers();
+}
+
+/// Run timers until none are left, sleeping until the next one is due: what keeps a program alive
+/// after its top level while timers are pending (#789).
+pub fn run_pending_timers() {
+    loop {
+        run_due_timers();
+        let next = REGISTRY.with(|r| r.borrow().values().map(|e| e.due).min());
+        match next {
+            Some(due) => std::thread::sleep(due.saturating_duration_since(Instant::now())),
+            None => break,
+        }
+    }
 }
 
 /// Run all due timer callbacks (including timers scheduled by other timers).
@@ -98,8 +114,11 @@ fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
         // (the monotonic id). REGISTRY is a HashMap whose iteration order is otherwise arbitrary,
         // which scrambled same-delay timers (e.g. three `setTimeout(_, 0)` firing out of order).
         due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (_, id, _, _, _) in &due {
+        for (_, id, _, _, iv) in &due {
             reg.remove(id);
+            if *iv > 0 {
+                FIRING.with(|f| f.borrow_mut().insert(*id));
+            }
         }
         due.into_iter()
             .map(|(_, id, cb, args, iv)| (id, cb, args, iv))
@@ -108,6 +127,10 @@ fn take_due_timers() -> Vec<(u64, Value, Vec<Value>, u64)> {
 }
 
 fn re_register_interval(id: u64, callback: Value, args: Vec<Value>, interval_ms: u64) {
+    // Cleared while its callback ran (#789).
+    if !FIRING.with(|f| f.borrow_mut().remove(&id)) {
+        return;
+    }
     let due = Instant::now() + Duration::from_millis(interval_ms);
     REGISTRY.with(|r| {
         r.borrow_mut().insert(
@@ -190,6 +213,7 @@ pub fn clear_timeout(args: &[Value]) -> Value {
             _ => None,
         })
         .unwrap_or(0);
+    FIRING.with(|f| f.borrow_mut().remove(&id));
     REGISTRY.with(|r| {
         r.borrow_mut().remove(&id);
     });

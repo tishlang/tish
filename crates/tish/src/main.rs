@@ -445,6 +445,9 @@ fn run_program(
             );
         }
         let mut eval = tishlang_eval::Evaluator::new();
+        if !features.is_empty() {
+            eval.restrict_capabilities(vm_capabilities_for_cli_run(features));
+        }
         let value = eval.eval_program(program)?;
         #[cfg(feature = "timers")]
         {

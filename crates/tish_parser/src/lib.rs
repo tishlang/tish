@@ -25,6 +25,7 @@ pub fn parse_with_options(source: &str, options: LexerOptions) -> Result<Program
     let tokens: Result<Vec<_>, _> = lexer.collect();
     let tokens = tokens?;
     let mut parser = Parser::new(&tokens);
+    parser.offside = !options.ignore_indent;
     parser.parse_program()
 }
 

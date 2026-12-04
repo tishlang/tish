@@ -73,6 +73,11 @@ fn synthetic_name_span(start: (usize, usize), name: &str) -> tishlang_ast::Span 
 }
 
 thread_local! {
+    /// When active, the first use of each name that resolves to no declaration (a global), filled by
+    /// `record_unresolved` during [`collect_free_globals`].
+    static FREE_NAMES: std::cell::RefCell<Option<std::collections::BTreeMap<String, tishlang_ast::Span>>> =
+        const { std::cell::RefCell::new(None) };
+
     /// When active, accumulates the definition spans that identifier uses resolve to during one
     /// `collect_unresolved_identifiers` scope-aware walk (`record_unresolved` already resolves every
     /// use). `collect_unused_bindings` activates it to learn which declarations are referenced in a
@@ -1777,6 +1782,11 @@ fn record_unresolved(
             }
         }
         None => {
+            FREE_NAMES.with(|f| {
+                if let Some(names) = f.borrow_mut().as_mut() {
+                    names.entry(name.to_string()).or_insert(span);
+                }
+            });
             if !is_runtime_global_ident(name.as_ref()) {
                 out.push(UnresolvedIdentifier {
                     name: name.clone(),
@@ -2222,6 +2232,17 @@ fn check_unresolved_stmt(
         }
         Statement::Break { .. } | Statement::Continue { .. } => {}
     }
+}
+
+/// The names a program reads that no declaration in it binds (globals such as `RegExp` or `fetch`),
+/// each with the span of its first use. Same walk and scope rules as
+/// [`collect_unresolved_identifiers`].
+pub fn collect_free_globals(
+    program: &Program,
+) -> std::collections::BTreeMap<String, tishlang_ast::Span> {
+    FREE_NAMES.with(|f| *f.borrow_mut() = Some(Default::default()));
+    let _ = collect_unresolved_identifiers(program);
+    FREE_NAMES.with(|f| f.borrow_mut().take().unwrap_or_default())
 }
 
 /// Collect unresolved simple-name references across `program` (top-level scope accumulates like `definition_span`).

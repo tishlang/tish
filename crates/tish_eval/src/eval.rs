@@ -196,6 +196,8 @@ pub struct Evaluator {
     /// `RangeError('Maximum call stack size exceeded')`, matching JS, rather than aborting the process.
     /// Defaults to [`DEFAULT_MAX_CALL_DEPTH`], overridable via `TISH_MAX_CALL_DEPTH`.
     max_call_depth: usize,
+    /// The capabilities `tish run --feature …` allows; `None` allows all of them (#794).
+    capabilities: Option<Rc<std::collections::HashSet<String>>>,
 }
 
 /// Default recursion ceiling: far deeper than any real non-pathological recursion, yet below where
@@ -337,6 +339,7 @@ impl Evaluator {
                     .map(|s| Value::String(s.into()))
                     .collect();
                 process_obj.insert("argv".into(), Value::Array(Rc::new(RefCell::new(argv))));
+                process_obj.insert("args".into(), Self::process_args_value());
                 let env_obj: PropMap = std::env::vars()
                     .map(|(k, v)| (Arc::from(k.as_str()), Value::String(v.into())))
                     .collect();
@@ -530,6 +533,7 @@ impl Evaluator {
             string_builder: Rc::new(StringBuilderState::default()),
             call_depth: Rc::new(std::cell::Cell::new(0)),
             max_call_depth: env_max_call_depth(),
+            capabilities: None,
         }
     }
 
@@ -1226,8 +1230,48 @@ impl Evaluator {
         Ok(path)
     }
 
+    /// `process.args` (#778): the user's arguments only.
+    #[cfg(feature = "process")]
+    fn process_args_value() -> Value {
+        let args = tishlang_core::process_args().into_iter().map(|s| Value::String(s.into())).collect();
+        Value::Array(Rc::new(RefCell::new(args)))
+    }
+
+    /// `tish run --feature …` (#794): remove the globals and built-in modules of every capability not
+    /// in `caps`, as the VM does.
+    pub fn restrict_capabilities(&mut self, caps: std::collections::HashSet<String>) {
+        let has = |c: &str| caps.contains(c) || caps.contains("full");
+        let mut gone: Vec<&str> = Vec::new();
+        if !has("process") {
+            gone.push("process");
+        }
+        if !has("timers") {
+            gone.extend(["setTimeout", "setInterval", "clearTimeout", "clearInterval"]);
+        }
+        if !has("http") {
+            gone.extend(["fetch", "fetchAll", "serve"]);
+        }
+        if !["http", "ws", "fs", "timers", "promise"].into_iter().any(has) {
+            gone.push("Promise");
+        }
+        let mut scope = self.scope.borrow_mut();
+        for name in gone {
+            scope.vars.remove(name);
+        }
+        drop(scope);
+        self.capabilities = Some(Rc::new(caps));
+    }
+
     /// Load built-in module (tish:fs, tish:http, tish:process, …) or a virtual module from native crates.
     fn load_builtin_module(&self, spec: &str) -> Result<Value, EvalError> {
+        if let (Some(caps), Some(cap)) = (&self.capabilities, spec.strip_prefix("tish:")) {
+            let gated = matches!(cap, "fs" | "http" | "process" | "timers" | "ws" | "tty");
+            if gated && !caps.contains(cap) && !caps.contains("full") {
+                return Err(EvalError::Error(format!(
+                    "Built-in module '{spec}' is not enabled for this run. Use e.g. tish run --feature {cap} (or full)."
+                )));
+            }
+        }
         if spec.starts_with("cargo:") {
             return Err(EvalError::Error(
                 "cargo:… imports are only supported when compiling with `tish build` and the Rust native backend. They link Cargo crates via package.json tish.rustDependencies and a generated native wrapper — not the interpreter or VM.".into(),
@@ -1446,6 +1490,7 @@ impl Evaluator {
                         "argv".into(),
                         Value::Array(Rc::new(RefCell::new(argv.clone()))),
                     );
+                    exports.insert("args".into(), Self::process_args_value());
                     let env_obj: PropMap = std::env::vars()
                         .map(|(key, value)| (Arc::from(key.as_str()), Value::String(value.into())))
                         .collect();
@@ -1461,6 +1506,7 @@ impl Evaluator {
                     process_obj.insert("execCapture".into(), Value::Native(natives::process_exec_capture));
                     process_obj.insert("execFileCapture".into(), Value::Native(natives::process_exec_file_capture));
                     process_obj.insert("argv".into(), Value::Array(Rc::new(RefCell::new(argv))));
+                    process_obj.insert("args".into(), Self::process_args_value());
                     process_obj.insert("env".into(), Value::object(env_obj));
                     exports.insert(
                         "process".into(),
@@ -1729,11 +1775,37 @@ impl Evaluator {
                 if let Expr::Member {
                     object,
                     prop: MemberProp::Name { name: method_name, .. },
+                    optional,
                     ..
                 } = callee.as_ref()
                 {
                     let obj = self.eval_expr(object)?;
+                    // `n?.f()` is `null` when `n` is, without evaluating the arguments (#788).
+                    if *optional && matches!(obj, Value::Null) {
+                        return Ok(Value::Null);
+                    }
                     let arg_vals = self.eval_call_args(args)?;
+                    // Map/Set `forEach` (#790): an interpreter callback can't be passed to the native
+                    // method, so iterate the collection here.
+                    if method_name.as_ref() == "forEach"
+                        && matches!(self.get_prop(&obj, "forEach"), Ok(Value::CoreFn(_)))
+                    {
+                        if let Some(items) = self.drain_eval_iterator(&obj) {
+                            let is_map = matches!(self.get_prop(&obj, "get"), Ok(Value::CoreFn(_)));
+                            let cb = arg_vals.first().cloned().unwrap_or(Value::Null);
+                            for item in items {
+                                let (v, k) = match &item {
+                                    Value::Array(pair) if is_map => {
+                                        let p = pair.borrow();
+                                        (p.get(1).cloned().unwrap_or(Value::Null), p.first().cloned().unwrap_or(Value::Null))
+                                    }
+                                    _ => (item.clone(), item.clone()),
+                                };
+                                self.call_func(&cb, &[v, k])?;
+                            }
+                            return Ok(Value::Null);
+                        }
+                    }
 
                     // `Array.from(source, mapFn?)` — handled inline so the mapFn callback runs with the
                     // interpreter context (a plain native has no `self`). Covers array / string / Set /
@@ -3807,6 +3879,7 @@ impl Evaluator {
             string_builder: Rc::clone(&self.string_builder),
             call_depth: Rc::clone(&self.call_depth),
             max_call_depth: self.max_call_depth,
+            capabilities: self.capabilities.clone(),
         };
         match eval.eval_statement(body) {
             Ok(v) => Ok(v),
@@ -4118,6 +4191,7 @@ impl Evaluator {
             string_builder: Rc::clone(&self.string_builder),
                     call_depth: Rc::clone(&self.call_depth),
                     max_call_depth: self.max_call_depth,
+                    capabilities: self.capabilities.clone(),
                 };
                 {
                     let mut s = scope.borrow_mut();

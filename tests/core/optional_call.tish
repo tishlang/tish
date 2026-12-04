@@ -1,0 +1,11 @@
+let calls = 0
+fn side() {
+  calls = calls + 1
+  return 1
+}
+let n = null
+let o = { a: { b: 5, f: (x) => x * 2 }, g: null }
+console.log(n?.a, n?.a.b.c, n?.f())
+console.log(n?.f(side()), calls)
+console.log(o?.a.b, o.a?.f(4), o.g?.h.i, o?.a.f(1))
+console.log(n?.a ?? 7)

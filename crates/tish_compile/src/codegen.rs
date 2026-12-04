@@ -598,6 +598,12 @@ fn run_type_check(program: &Program) -> Result<(), CompileError> {
             ));
         }
     }
+    gradual_type_check(program)
+}
+
+/// The opt-in gradual type check alone (`TISH_CHECK` / `--check`), for targets that don't go through
+/// this codegen, such as `--target js` (#793).
+pub fn gradual_type_check(program: &Program) -> Result<(), CompileError> {
     let mode = std::env::var("TISH_CHECK").unwrap_or_default();
     if mode.is_empty() || mode == "0" {
         return Ok(());
@@ -2286,11 +2292,12 @@ impl Codegen {
                     "kill" => Some("Value::native(|args: &[Value]| tishlang_runtime::process_kill(args))"),
                     "pid" => Some("Value::native(|args: &[Value]| tishlang_runtime::process_pid(args))"),
                     "argv" => Some("Value::Array(VmRef::new(std::env::args().map(|s| Value::String(s.into())).collect()))"),
+                    "args" => Some("Value::Array(VmRef::new(std::env::args().skip(1).map(|s| Value::String(s.into())).collect()))"),
                     "env" => Some("Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect())"),
                     // Node-style platform string so `process.platform` reads identically on the JS
                     // target (Node's real global) and native (this): macos->darwin, windows->win32.
                     "platform" => Some("Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())"),
-                    "process" => Some("{ let mut m = ObjectMap::default(); m.insert(Arc::from(\"exit\"), Value::native(|args: &[Value]| tish_process_exit(args))); m.insert(Arc::from(\"cwd\"), Value::native(|args: &[Value]| tish_process_cwd(args))); m.insert(Arc::from(\"exec\"), Value::native(|args: &[Value]| tish_process_exec(args))); m.insert(Arc::from(\"execFile\"), Value::native(|args: &[Value]| tish_process_exec_file(args))); m.insert(Arc::from(\"execCapture\"), Value::native(|args: &[Value]| tish_process_exec_capture(args))); m.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args))); m.insert(Arc::from(\"argv\"), Value::Array(VmRef::new(std::env::args().map(|s| Value::String(s.into())).collect()))); m.insert(Arc::from(\"env\"), Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect::<ObjectMap>())); m.insert(Arc::from(\"platform\"), Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())); Value::object(m) }"),
+                    "process" => Some("{ let mut m = ObjectMap::default(); m.insert(Arc::from(\"exit\"), Value::native(|args: &[Value]| tish_process_exit(args))); m.insert(Arc::from(\"cwd\"), Value::native(|args: &[Value]| tish_process_cwd(args))); m.insert(Arc::from(\"exec\"), Value::native(|args: &[Value]| tish_process_exec(args))); m.insert(Arc::from(\"execFile\"), Value::native(|args: &[Value]| tish_process_exec_file(args))); m.insert(Arc::from(\"execCapture\"), Value::native(|args: &[Value]| tish_process_exec_capture(args))); m.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args))); m.insert(Arc::from(\"argv\"), Value::Array(VmRef::new(std::env::args().map(|s| Value::String(s.into())).collect()))); m.insert(Arc::from(\"args\"), Value::Array(VmRef::new(std::env::args().skip(1).map(|s| Value::String(s.into())).collect()))); m.insert(Arc::from(\"env\"), Value::object(std::env::vars().map(|(k,v)| (Arc::from(k.as_str()), Value::String(v.into()))).collect::<ObjectMap>())); m.insert(Arc::from(\"platform\"), Value::String(match std::env::consts::OS { \"macos\" => \"darwin\", \"windows\" => \"win32\", o => o }.into())); Value::object(m) }"),
                     _ => None,
                 },
             "tish:ws" if self.has_feature("ws") => match export_name {
@@ -3029,6 +3036,37 @@ impl Codegen {
     }
 
     fn emit_program(&mut self, program: &Program) -> Result<(), CompileError> {
+        // #777: a global that only exists with a capability is a Tish error naming the flag when the
+        // build leaves that capability out, not rustc's E0425 on the generated code.
+        const GATED: &[(&str, &str)] = &[
+            ("process", "process"),
+            ("setTimeout", "timers"),
+            ("setInterval", "timers"),
+            ("clearTimeout", "timers"),
+            ("clearInterval", "timers"),
+            ("fetch", "http"),
+            ("fetchAll", "http"),
+            ("serve", "http"),
+            ("registerStaticRoute", "http"),
+            ("readFile", "fs"),
+            ("writeFile", "fs"),
+            ("fileExists", "fs"),
+            ("isDir", "fs"),
+            ("readDir", "fs"),
+            ("mkdir", "fs"),
+            ("RegExp", "regex"),
+        ];
+        let used = tishlang_resolve::collect_free_globals(program);
+        for (name, feature) in GATED {
+            if let Some(span) = used.get(*name) {
+                if !self.has_feature(feature) {
+                    return Err(CompileError::new(
+                        format!("`{name}` needs the `{feature}` capability: build with --feature {feature}"),
+                        Some(*span),
+                    ));
+                }
+            }
+        }
         // Only GBA `font:`/`emoji:` schemes consume `{charset}` (and both `render_template`
         // callers that read `string_charset` are Gba-gated), so skip the whole-program string walk
         // for every other target — its result is never read off-GBA.
@@ -3798,6 +3836,7 @@ impl Codegen {
             self.writeln("p.insert(Arc::from(\"execFileCapture\"), Value::native(|args: &[Value]| tish_process_exec_file_capture(args)));");
             self.writeln("let argv: Vec<Value> = std::env::args().map(|s| Value::String(s.into())).collect();");
             self.writeln("p.insert(Arc::from(\"argv\"), Value::Array(VmRef::new(argv)));");
+            self.writeln("p.insert(Arc::from(\"args\"), Value::Array(VmRef::new(std::env::args().skip(1).map(|s| Value::String(s.into())).collect())));");
             self.writeln("let mut env_obj = ObjectMap::default();");
             self.writeln("for (key, value) in std::env::vars() {");
             self.indent += 1;
@@ -4013,7 +4052,12 @@ impl Codegen {
         // `setTimeout(cb, 0)` callbacks that never coincided with a blocking-op drain,
         // diverging from interp/vm/cranelift/wasi (which drain at end-of-program).
         if self.has_feature("timers") {
-            self.writeln("tishlang_runtime::drain_timers();");
+            // A library's `run()` returns to its host instead of waiting for its timers.
+            if self.emit_mode == crate::NativeEmitMode::RustLib {
+                self.writeln("tishlang_runtime::drain_timers();");
+            } else {
+                self.writeln("tishlang_runtime::run_pending_timers();");
+            }
         }
 
         // RustLib: hand the entry module's exported bindings to the thread-local table before
@@ -8753,6 +8797,25 @@ impl Codegen {
                 }
             }
             Expr::Call { callee, args, .. } => {
+                // `n?.f()` is `null` when `n` is, without evaluating the arguments (#788).
+                if let Expr::Member {
+                    object,
+                    prop: MemberProp::Name { name, .. },
+                    optional: true,
+                    ..
+                } = callee.as_ref()
+                {
+                    let obj = self.emit_expr(object)?;
+                    let args_code = self.emit_call_args(args)?;
+                    return Ok(format!(
+                        "{{ let _obj = ({}).clone(); if matches!(_obj, Value::Null) {{ Value::Null }} else {{ \
+                         let _callee = tishlang_runtime::get_prop(&_obj, {:?}); let _args = {}; \
+                         tishlang_runtime::value_call(&_callee, _args.as_slice()) }} }}",
+                        obj,
+                        name.as_ref(),
+                        args_code
+                    ));
+                }
                 // #315: JSON.stringify(x) where x has a statically-known simple-struct type
                 // → emit a direct per-struct serializer (byte-identical to node) that writes
                 // straight into a String, skipping the per-call ObjectMap/PropMap Value

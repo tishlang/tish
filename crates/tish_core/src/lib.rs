@@ -52,7 +52,9 @@ pub use compat::{
     install_clock, install_rng, next_u64, now_ms, random_f64, seed_rng, FloatExt, SingleCore,
 };
 
-pub use console_style::{format_value_styled, format_values_for_console, use_console_colors};
+pub use console_style::{
+    console_level_enabled, format_value_styled, format_values_for_console, use_console_colors,
+};
 pub use json::{
     escape_json_string_into, json_parse, json_stringify, json_stringify_into, write_json_number,
 };
@@ -92,6 +94,17 @@ pub fn set_process_argv(argv: Vec<String>) {
 /// See [`set_process_argv`]. No-op under `portable`.
 #[cfg(feature = "portable")]
 pub fn set_process_argv(_argv: Vec<String>) {}
+
+/// `process.args` (#778): only the user's arguments, the same on every backend. `process.argv` holds
+/// `[tish, script, ...args]` under `tish run` (the [`set_process_argv`] override) but `[exe, ...args]`
+/// in a built binary.
+pub fn process_args() -> Vec<String> {
+    #[cfg(not(feature = "portable"))]
+    let skip = if PROCESS_ARGV.get().is_some() { 2 } else { 1 };
+    #[cfg(feature = "portable")]
+    let skip = 1;
+    process_argv().into_iter().skip(skip).collect()
+}
 
 /// The argv a script should see as `process.argv`: the [`set_process_argv`] override if present,
 /// else the host process's `std::env::args()`. Empty under `portable`.

@@ -86,7 +86,7 @@ pub use codegen::CompileError;
 pub use codegen::{
     compile, compile_project, compile_project_full, compile_project_full_emit,
     compile_with_features, compile_with_native_modules, compile_with_native_modules_emit,
-    compile_with_native_modules_emit_exports, compile_with_project_root,
+    compile_with_native_modules_emit_exports, compile_with_project_root, gradual_type_check,
 };
 pub use platform_resolve::{
     apply_resolve_env, parse_platform, parse_surface, platform_suffixes, platform_virtual_keys,

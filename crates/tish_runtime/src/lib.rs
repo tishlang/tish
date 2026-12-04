@@ -4,7 +4,6 @@
 //! and other builtin functions for compiled Tish programs.
 
 use std::fmt;
-use std::sync::OnceLock;
 use tishlang_builtins::helpers::extract_num;
 #[cfg(feature = "fs")]
 use tishlang_builtins::helpers::make_error_value;
@@ -747,51 +746,30 @@ pub fn fn_unwind(e: Box<dyn std::error::Error>) -> Value {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LogLevel {
-    Debug = 0,
-    Info = 1,
-    Log = 2,
-    Warn = 3,
-    Error = 4,
-}
-
-static LOG_LEVEL: OnceLock<LogLevel> = OnceLock::new();
-
-fn get_log_level() -> LogLevel {
-    *LOG_LEVEL.get_or_init(|| match std::env::var("TISH_LOG_LEVEL").as_deref() {
-        Ok("debug") => LogLevel::Debug,
-        Ok("info") => LogLevel::Info,
-        Ok("warn") => LogLevel::Warn,
-        Ok("error") => LogLevel::Error,
-        _ => LogLevel::Log,
-    })
-}
-
 fn format_args(args: &[Value]) -> String {
     tishlang_core::format_values_for_console(args, tishlang_core::use_console_colors())
 }
 
 pub fn console_debug(args: &[Value]) {
-    if get_log_level() <= LogLevel::Debug {
+    if tishlang_core::console_level_enabled(0) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_info(args: &[Value]) {
-    if get_log_level() <= LogLevel::Info {
+    if tishlang_core::console_level_enabled(1) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_log(args: &[Value]) {
-    if get_log_level() <= LogLevel::Log {
+    if tishlang_core::console_level_enabled(2) {
         println!("{}", format_args(args));
     }
 }
 
 pub fn console_warn(args: &[Value]) {
-    if get_log_level() <= LogLevel::Warn {
+    if tishlang_core::console_level_enabled(3) {
         eprintln!("{}", format_args(args));
     }
 }
@@ -1948,7 +1926,7 @@ pub fn http_serve_per_worker(
 
 pub use timers::{
     clear_interval as timer_clear_interval, clear_timeout as timer_clear_timeout, drain_timers,
-    set_interval as timer_set_interval, set_timeout as timer_set_timeout,
+    run_pending_timers, set_interval as timer_set_interval, set_timeout as timer_set_timeout,
 };
 
 #[cfg(any(feature = "http", feature = "promise"))]

@@ -6,7 +6,7 @@ use tishlang_compile::compile_project_full;
 fn compile(rel: &str) -> String {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest.join("../..").join(rel).canonicalize().unwrap();
-    compile_project_full(&path, path.parent(), &[], true).unwrap().0
+    compile_project_full(&path, path.parent(), &["http".to_string()], true).unwrap().0
 }
 #[test]
 fn option_boxing_borrows_not_moves() {
