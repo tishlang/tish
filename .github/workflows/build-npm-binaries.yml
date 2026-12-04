@@ -302,7 +302,7 @@ jobs:
       # downloads. PRs now build the Linux entries only (they still prove the release build
       # compiles); main pushes, workflow_dispatch and PRs carrying the `build:all` label get the
       # full matrix. The `pr` flag is stripped from the output so the matrix job names are the same
-      # as before (`build (darwin-arm64, macos-14, ...)`).
+      # as before (`build (darwin-arm64, macos-15, ...)`).
       - name: Select platforms
         id: plan
         env:
@@ -313,8 +313,8 @@ jobs:
           [
             { "platform": "linux-x64",    "os": "ubuntu-22.04",                    "target": "x86_64-unknown-linux-gnu",  "binary_name": "tish",     "pr": true  },
             { "platform": "linux-arm64",  "os": "blacksmith-4vcpu-ubuntu-2404-arm", "target": "aarch64-unknown-linux-gnu", "binary_name": "tish",     "pr": true  },
-            { "platform": "darwin-arm64", "os": "macos-14",                        "target": "aarch64-apple-darwin",      "binary_name": "tish",     "pr": false },
-            { "platform": "darwin-x64",   "os": "macos-14",                        "target": "x86_64-apple-darwin",       "binary_name": "tish",     "pr": false },
+            { "platform": "darwin-arm64", "os": "macos-15",                        "target": "aarch64-apple-darwin",      "binary_name": "tish",     "pr": false },
+            { "platform": "darwin-x64",   "os": "macos-15",                        "target": "x86_64-apple-darwin",       "binary_name": "tish",     "pr": false },
             { "platform": "win32-x64",    "os": "windows-latest",                  "target": "x86_64-pc-windows-msvc",    "binary_name": "tish.exe", "pr": false }
           ]
           JSON
