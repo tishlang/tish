@@ -1,0 +1,5 @@
+let tick 1 true
+let tick 2 true
+const sees itself true
+fn let sees true
+fn const sees true

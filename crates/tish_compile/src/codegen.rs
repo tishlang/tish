@@ -6620,6 +6620,19 @@ impl Codegen {
                         ));
                     }
                 } else {
+                    // #800: `const id = setInterval(() => id)` — the initialiser's closure captures
+                    // this binding's cell, so the cell is declared (and in scope) before it.
+                    let self_capture = self.refcell_wrapped_vars.contains(name.as_ref())
+                        && !(self.is_module_var_static(name.as_ref())
+                            && self.outer_vars_stack.len() == 1)
+                        && Self::stmt_closure_captures_ident(stmt, name);
+                    if self_capture {
+                        self.writeln(&format!("let {} = VmRef::new(Value::Null);", escaped_name));
+                        self.rc_cell_storage_define(name.as_ref());
+                        if let Some(scope) = self.outer_vars_stack.last_mut() {
+                            scope.push(name.to_string());
+                        }
+                    }
                     // Original Value-based codegen
                     let (expr_str, clone_needed) = match init.as_ref() {
                         Some(e) => {
@@ -6648,6 +6661,9 @@ impl Codegen {
                         );
                         self.writeln(&format!("*{}.borrow_mut() = {};", escaped_name, init_val));
                         self.rc_cell_storage_define(name.as_ref());
+                    } else if self_capture {
+                        self.writeln(&format!("*{}.borrow_mut() = {};", escaped_name, init_val));
+                        return Ok(());
                     } else if self.refcell_wrapped_vars.contains(name.as_ref()) {
                         self.writeln(&format!("let {} = VmRef::new({});", escaped_name, init_val));
                         self.rc_cell_storage_define(name.as_ref());
@@ -11982,6 +11998,29 @@ impl Codegen {
                     }
                 }
             }
+            // #800: a closure in an assignment's value (`id = setInterval(() => id)`) captures too.
+            Expr::Assign { value, .. }
+            | Expr::CompoundAssign { value, .. }
+            | Expr::LogicalAssign { value, .. } => {
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::MemberAssign { object, value, .. } => {
+                Self::collect_captured_block_vars_from_expr(object, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::IndexAssign { object, index, value, .. } => {
+                Self::collect_captured_block_vars_from_expr(object, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(index, block_vars, result);
+                Self::collect_captured_block_vars_from_expr(value, block_vars, result);
+            }
+            Expr::Unary { operand, .. } | Expr::Await { operand, .. } => {
+                Self::collect_captured_block_vars_from_expr(operand, block_vars, result);
+            }
+            Expr::TemplateLiteral { exprs, .. } => {
+                for e in exprs {
+                    Self::collect_captured_block_vars_from_expr(e, block_vars, result);
+                }
+            }
             _ => {}
         }
     }
@@ -12120,6 +12159,13 @@ impl Codegen {
         let mut assigned_in_scope = HashSet::new();
         for s in statements {
             Self::collect_assigned_idents_in_stmt(s, &mut assigned_in_scope);
+            // #800: `const id = setInterval(() => id)` — the declaration itself assigns after
+            // the closure captured it.
+            if let Statement::VarDecl { name, init: Some(_), .. } = s {
+                if Self::stmt_closure_captures_ident(s, name) {
+                    assigned_in_scope.insert(name.to_string());
+                }
+            }
         }
         captured.retain(|v| assigned_in_scope.contains(v));
         // A `for (let i = 0; …; i++)` counter is declared ONCE in the header but is a

@@ -1,0 +1,18 @@
+// #800: a closure created inside the assignment to (or declaration of) the variable it reads must
+// see the assigned value once it runs.
+let id = null
+let n = 0
+id = setInterval(() => {
+  n = n + 1
+  console.log("let tick", n, id !== null)
+  if (n === 2) clearInterval(id)
+}, 10)
+
+const self = setTimeout(() => console.log("const sees itself", self !== null), 30)
+
+fn inner() {
+  let t = null
+  t = setTimeout(() => console.log("fn let sees", t !== null), 40)
+  const u = setTimeout(() => console.log("fn const sees", u !== null), 50)
+}
+inner()

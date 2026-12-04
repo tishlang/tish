@@ -1102,12 +1102,32 @@ fn find_project_toolchain_channel(start: &Path) -> Option<String> {
 /// Tish checkout the runtime comes from — shared by every build, so the runtime is compiled once and reused.
 /// Never the checkout's own `target/`: Cargo names the binary after `-o`, so `-o tish` would have replaced the
 /// compiler in `target/release/` and `-o sh` shadowed the system shell for anything with it on `PATH`.
+/// An installed compiler (npm/brew) ships no `target/`, so it uses the user cache dir instead (#802) — without
+/// it every build compiled the whole dependency tree from scratch in its per-process temp dir.
 fn native_target_dir(runtime_path: &str) -> Option<PathBuf> {
     if let Some(dir) = shared_native_target_dir() {
         return Some(dir);
     }
     let workspace_target = Path::new(runtime_path).parent()?.parent()?.join("target");
-    workspace_target.exists().then(|| workspace_target.join("tish-native"))
+    if workspace_target.exists() {
+        return Some(workspace_target.join("tish-native"));
+    }
+    let dir = user_cache_dir()?.join("tish").join("native-target");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The platform's per-user cache directory (`$XDG_CACHE_HOME`, `~/Library/Caches`, `%LOCALAPPDATA%`).
+fn user_cache_dir() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return env("LOCALAPPDATA");
+    }
+    if let Some(dir) = env("XDG_CACHE_HOME") {
+        return Some(dir);
+    }
+    let home = env("HOME")?;
+    Some(if cfg!(target_os = "macos") { home.join("Library/Caches") } else { home.join(".cache") })
 }
 
 fn shared_native_target_dir() -> Option<PathBuf> {

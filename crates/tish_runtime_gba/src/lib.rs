@@ -125,6 +125,17 @@ pub fn value_call(callee: &Value, args: &[Value]) -> Value {
     tishlang_core::value_call(callee, args)
 }
 
+/// Whether `obj` has its own callable property `name` (mirrors `tishlang_runtime::has_own_method`;
+/// emitted before a builtin method fast path so a plain object's `push`/`get`/… wins).
+pub fn has_own_method(obj: &Value, name: &str) -> bool {
+    matches!(obj, Value::Object(_)) && matches!(get_prop(obj, name), Value::Function(_))
+}
+
+/// Call `obj`'s own method `name` (see [`has_own_method`]).
+pub fn call_own_method(obj: &Value, name: &str, args: &[Value]) -> Value {
+    value_call(&get_prop(obj, name), args)
+}
+
 /// Append `v`'s JS string-concat form to `buf` (no throwaway `String`).
 #[inline]
 pub fn push_value_str(buf: &mut String, v: &Value) {
